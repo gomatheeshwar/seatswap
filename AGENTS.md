@@ -63,3 +63,11 @@ locking, cycle detection), still explain the design well enough that the author 
 * Point out mistakes and weak design honestly, and keep scope from growing.
 * SyncMesh (an offline sync library) is a separate, later project. Do not mix it into this repo.
 
+## Rules for every task
+- Run pytest before saying a task is done, and show me the results.
+- Never weaken, skip, or delete a test to make it pass.
+- Keep changes small and touch only the files the task needs. Ask before adding dependencies.
+- Never read or print .env or passwords.
+- After each task, explain what you did in beginner terms and ask me one question to check I understood.
+- Update the Status section when a milestone is finished.
+
