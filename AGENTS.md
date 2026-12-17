@@ -39,13 +39,27 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-* Repo created and `schema.sql` committed and pushed.
-* &#x20;PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database, and all five tables exist.
-* &#x20;Next: Python environment setup and the first FastAPI endpoints.Working with the author
+As of 2026-12-17 (Week 1, in progress):
+
+* Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
+* Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
+`.env.example` shows the expected keys.
+* Done: `POST /students`, `POST /courses`, `POST /offerings` in `main.py`. Request models share an `InputModel` base
+(trim strings, reject empty strings and unknown fields); endpoints get a connection through the `DbConn` dependency.
+* Done: 17 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+(`tests/conftest.py`), so tests never touch real data.
+* Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
+foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
+* Next: register and drop endpoints, updating `seats_taken` in the same transaction as the registration change.
+This finishes Week 1.
+
+## Working with the author
+
 * The author is a beginner with Git, the terminal, and backend development. Give exact commands for Windows PowerShell,
 one small step at a time, and explain why each step matters.
-* For the core logic (swap execution, locking, cycle detection), prefer guiding and reviewing over handing over finished
-code, so the author can explain every decision in interviews. Confirm this preference with the author.
+* Claude writes the code and explains each change as it goes (what it does, why, and the concept behind it). The author
+first tried typing code from Claude's guidance and found it too hard at this stage. For the core logic (swap execution,
+locking, cycle detection), still explain the design well enough that the author can defend every decision in interviews.
 * Point out mistakes and weak design honestly, and keep scope from growing.
 * SyncMesh (an offline sync library) is a separate, later project. Do not mix it into this repo.
 
