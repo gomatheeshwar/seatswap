@@ -19,6 +19,22 @@ def db():
 
 
 @pytest.fixture
+def course_id(db):
+    """A course inserted directly into the test database."""
+    return db.execute(
+        "INSERT INTO courses (code, title) VALUES ('CS101', 'Beginner''s Python') RETURNING id"
+    ).fetchone()[0]
+
+
+@pytest.fixture
+def student_id(db):
+    """A student inserted directly into the test database."""
+    return db.execute(
+        "INSERT INTO students (reg_no, name) VALUES ('TEST001', 'Asha') RETURNING id"
+    ).fetchone()[0]
+
+
+@pytest.fixture
 def client(db):
     app.dependency_overrides[get_db] = lambda: db
     try:

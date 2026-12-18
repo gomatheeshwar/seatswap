@@ -1,14 +1,6 @@
 import pytest
 
 
-@pytest.fixture
-def course_id(db):
-    """Every offering needs a course, so insert one directly into the test database."""
-    return db.execute(
-        "INSERT INTO courses (code, title) VALUES ('CS101', 'Beginner''s Python') RETURNING id"
-    ).fetchone()[0]
-
-
 def offering_payload(course_id, /, **changes):
     """A valid request body; tests override only the fields they care about."""
     payload = {

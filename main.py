@@ -45,6 +45,16 @@ class Offering(OfferingCreate):
     seats_taken: int
 
 
+class RegistrationCreate(InputModel):
+    student_id: int = Field(gt=0)
+    offering_id: int = Field(gt=0)
+
+
+class Registration(RegistrationCreate):
+    id: int
+    course_id: int
+
+
 class ErrorResponse(BaseModel):
     detail: str
 
@@ -164,4 +174,112 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
         )
 
     return Offering(id=row[0], seats_taken=row[1], **offering.model_dump())
+
+
+@app.post(
+    "/registrations",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        status.HTTP_400_BAD_REQUEST: {
+            "model": ErrorResponse,
+            "description": "Student or offering does not exist",
+        },
+        status.HTTP_409_CONFLICT: {
+            "model": ErrorResponse,
+            "description": "Offering is full, or student already registered for this course",
+        },
+    },
+)
+def create_registration(registration: RegistrationCreate, conn: DbConn) -> Registration:
+    try:
+        # Taking the seat and inserting the registration succeed or fail together.
+        with conn.transaction():
+            # Take a seat only if one is free. The UPDATE also locks this offering row,
+            # so two requests for the last seat run one after the other, never both.
+            seat = conn.execute(
+                """
+                UPDATE offerings
+                SET seats_taken = seats_taken + 1
+                WHERE id = %s AND seats_taken < capacity
+                RETURNING course_id
+                """,
+                (registration.offering_id,),
+            ).fetchone()
+
+            if seat is None:
+                exists = conn.execute(
+                    "SELECT 1 FROM offerings WHERE id = %s", (registration.offering_id,)
+                ).fetchone()
+                if exists is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Offering does not exist",
+                    )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Offering is full",
+                )
+
+            course_id = seat[0]
+            row = conn.execute(
+                """
+                INSERT INTO registrations (student_id, course_id, offering_id)
+                VALUES (%s, %s, %s)
+                RETURNING id
+                """,
+                (registration.student_id, course_id, registration.offering_id),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        # UNIQUE (student_id, course_id): one offering per course per student.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Student is already registered for this course",
+        ) from None
+    except psycopg.errors.ForeignKeyViolation:
+        # The offering was found above, so the missing row must be the student.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student does not exist",
+        ) from None
+
+    return Registration(id=row[0], course_id=course_id, **registration.model_dump())
+
+
+@app.delete(
+    "/registrations/{registration_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "model": ErrorResponse,
+            "description": "Registration does not exist",
+        },
+    },
+)
+def drop_registration(registration_id: int, conn: DbConn) -> None:
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Registration does not exist",
+    )
+
+    found = conn.execute(
+        "SELECT offering_id FROM registrations WHERE id = %s", (registration_id,)
+    ).fetchone()
+    if found is None:
+        raise not_found
+
+    # Giving the seat back and deleting the registration succeed or fail together.
+    with conn.transaction():
+        # Lock the offering row first, the same order create_registration uses,
+        # so a register and a drop can never wait on each other in a circle (deadlock).
+        conn.execute(
+            "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
+            (found[0],),
+        )
+        deleted = conn.execute(
+            "DELETE FROM registrations WHERE id = %s RETURNING id", (registration_id,)
+        ).fetchone()
+        if deleted is None:
+            # Another request dropped it while we waited for the lock.
+            # Raising inside the block rolls back the seat we just gave back.
+            raise not_found
 
