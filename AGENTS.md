@@ -39,19 +39,24 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-As of 2026-12-17 (Week 1, in progress):
+As of 2026-12-18 (Week 1 done):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
 `.env.example` shows the expected keys.
 * Done: `POST /students`, `POST /courses`, `POST /offerings` in `main.py`. Request models share an `InputModel` base
 (trim strings, reject empty strings and unknown fields); endpoints get a connection through the `DbConn` dependency.
-* Done: 17 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: `POST /registrations` (register) and `DELETE /registrations/{id}` (drop). Register takes a seat with
+`UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
+savepoint, so a failed insert gives the seat back. Drop gives the seat back and deletes the row together. Both lock the
+offering row first (consistent lock order).
+* Done: 30 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
-* Next: register and drop endpoints, updating `seats_taken` in the same transaction as the registration change.
-This finishes Week 1.
+* Not yet proven: behavior under real concurrency. Current tests send one request at a time; the locking is reasoned,
+not tested.
+* Next (Week 2): concurrency tests with many threads racing for the last seat, then the two-way atomic swap.
 
 ## Working with the author
 
