@@ -2,14 +2,14 @@ import psycopg
 import pytest
 
 
-def add_offering(db, course_id, faculty_name):
+def add_offering(db, course_id, faculty_name, capacity=60):
     return db.execute(
         """
         INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-        VALUES (%s, %s, 'A1', 60)
+        VALUES (%s, %s, 'A1', %s)
         RETURNING id
         """,
-        (course_id, faculty_name),
+        (course_id, faculty_name, capacity),
     ).fetchone()[0]
 
 
@@ -218,3 +218,119 @@ def test_invalid_swap_request_is_not_inserted(client, db, student_id, x_and_y, c
 
     assert response.status_code == 422
     assert request_count(db) == 0
+
+
+# ---------- matching and executing swaps ----------
+
+
+def add_student(db, reg_no):
+    return db.execute(
+        "INSERT INTO students (reg_no, name) VALUES (%s, %s) RETURNING id", (reg_no, reg_no)
+    ).fetchone()[0]
+
+
+def held_offering(db, student_id):
+    return db.execute(
+        "SELECT offering_id FROM registrations WHERE student_id = %s", (student_id,)
+    ).fetchone()[0]
+
+
+def seats(db, offering_id):
+    return db.execute(
+        "SELECT seats_taken FROM offerings WHERE id = %s", (offering_id,)
+    ).fetchone()[0]
+
+
+def status_of(client, request_id):
+    return client.get(f"/swap-requests/{request_id}").json()["status"]
+
+
+@pytest.fixture
+def full_pair(client, db, course_id):
+    """Offerings x and y with one seat each, both full: Asha holds x, Ravi holds y."""
+    x = add_offering(db, course_id, "Dr. Rao", capacity=1)
+    y = add_offering(db, course_id, "Dr. Iyer", capacity=1)
+    asha = add_student(db, "ASHA")
+    ravi = add_student(db, "RAVI")
+    register(client, asha, x)
+    register(client, ravi, y)
+    return x, y, asha, ravi
+
+
+def test_opposite_requests_swap_even_when_both_offerings_are_full(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    first = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+    assert first["status"] == "pending"
+
+    second = client.post("/swap-requests", json=swap_body(ravi, y, x, key="ravi-1"))
+
+    assert second.status_code == 201
+    assert second.json()["status"] == "executed"
+    assert status_of(client, first["id"]) == "executed"
+    assert held_offering(db, asha) == y
+    assert held_offering(db, ravi) == x
+    assert (seats(db, x), seats(db, y)) == (1, 1)  # no seat was ever freed
+
+
+def test_requests_in_the_same_direction_do_not_match(client, db, full_pair):
+    x, y, asha, _ = full_pair
+    meera = add_student(db, "MEERA")
+    db.execute("UPDATE offerings SET capacity = 2 WHERE id = %s", (x,))
+    register(client, meera, x)
+
+    client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1"))
+    response = client.post("/swap-requests", json=swap_body(meera, x, y, key="meera-1"))
+
+    assert response.json()["status"] == "pending"
+    assert held_offering(db, asha) == x
+    assert held_offering(db, meera) == x
+
+
+def test_oldest_pending_request_is_matched_first(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    meera = add_student(db, "MEERA")
+    db.execute("UPDATE offerings SET capacity = 2 WHERE id = %s", (x,))
+    register(client, meera, x)
+    asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
+    meera_request = client.post("/swap-requests", json=swap_body(meera, x, y, key="m")).json()
+
+    client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
+
+    assert status_of(client, asha_request["id"]) == "executed"
+    assert status_of(client, meera_request["id"]) == "pending"
+    assert held_offering(db, asha) == y
+    assert held_offering(db, meera) == x
+
+
+def test_stale_request_is_expired_and_skipped(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    meera = add_student(db, "MEERA")
+    db.execute("UPDATE offerings SET capacity = 2 WHERE id = %s", (x,))
+    register(client, meera, x)
+    asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
+    meera_request = client.post("/swap-requests", json=swap_body(meera, x, y, key="m")).json()
+    asha_registration = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s", (asha,)
+    ).fetchone()[0]
+    assert client.delete(f"/registrations/{asha_registration}").status_code == 204
+
+    response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
+
+    assert response.json()["status"] == "executed"
+    assert status_of(client, asha_request["id"]) == "expired"
+    assert status_of(client, meera_request["id"]) == "executed"
+    assert held_offering(db, meera) == y
+    assert held_offering(db, ravi) == x
+
+
+def test_retry_after_execution_returns_executed_request(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1"))
+    client.post("/swap-requests", json=swap_body(ravi, y, x, key="ravi-1"))
+
+    retry = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1"))
+
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "executed"
+    assert held_offering(db, asha) == y  # the retry did not swap anyone back
+    assert held_offering(db, ravi) == x
