@@ -334,3 +334,79 @@ def test_retry_after_execution_returns_executed_request(client, db, full_pair):
     assert retry.json()["status"] == "executed"
     assert held_offering(db, asha) == y  # the retry did not swap anyone back
     assert held_offering(db, ravi) == x
+
+
+# ---------- multi-party swaps (cycles) ----------
+
+
+def full_ring(client, db, course_id, size):
+    """`size` full offerings with one seat each, and one student holding each of them."""
+    offerings = [add_offering(db, course_id, f"Dr. {n}", capacity=1) for n in range(size)]
+    students = [add_student(db, f"RING{n}") for n in range(size)]
+    for student, offering in zip(students, offerings):
+        register(client, student, offering)
+    return offerings, students
+
+
+def ask_round_the_ring(client, offerings, students):
+    """Each student asks for the next offering; the last one asks for the first."""
+    responses = []
+    for n, student in enumerate(students):
+        want = offerings[(n + 1) % len(offerings)]
+        body = swap_body(student, offerings[n], want, key=f"ring-{n}")
+        responses.append(client.post("/swap-requests", json=body))
+    return responses
+
+
+def test_three_way_swap_between_full_offerings(client, db, course_id):
+    (x, y, z), (asha, ravi, meera) = full_ring(client, db, course_id, 3)
+
+    first, second, last = ask_round_the_ring(client, [x, y, z], [asha, ravi, meera])
+
+    # No two-way match exists, so the first two wait; the third closes the cycle.
+    assert first.json()["status"] == "pending"
+    assert second.json()["status"] == "pending"
+    assert last.status_code == 201
+    assert last.json()["status"] == "executed"
+    assert status_of(client, first.json()["id"]) == "executed"
+    assert status_of(client, second.json()["id"]) == "executed"
+    assert held_offering(db, asha) == y
+    assert held_offering(db, ravi) == z
+    assert held_offering(db, meera) == x
+    assert (seats(db, x), seats(db, y), seats(db, z)) == (1, 1, 1)  # no seat was ever freed
+
+
+@pytest.mark.parametrize(("size", "expected"), [(5, "executed"), (6, "pending")])
+def test_longest_allowed_cycle(client, db, course_id, size, expected):
+    offerings, students = full_ring(client, db, course_id, size)
+
+    responses = ask_round_the_ring(client, offerings, students)
+
+    assert responses[-1].json()["status"] == expected
+    moved = [held_offering(db, s) != o for s, o in zip(students, offerings)]
+    assert moved == [expected == "executed"] * size  # everyone moves, or nobody does
+
+
+def test_stale_request_is_expired_and_never_used_in_a_cycle(client, db, course_id):
+    (x, y, z), (asha, ravi, meera) = full_ring(client, db, course_id, 3)
+    kiran = add_student(db, "KIRAN")
+    client.post("/swap-requests", json=swap_body(asha, x, y, key="asha"))
+    ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, z, key="ravi")).json()
+    # Ravi drops y, so his request can never run. Kiran takes the freed seat and asks the same.
+    ravi_registration = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s", (ravi,)
+    ).fetchone()[0]
+    assert client.delete(f"/registrations/{ravi_registration}").status_code == 204
+    register(client, kiran, y)
+    kiran_request = client.post("/swap-requests", json=swap_body(kiran, y, z, key="kiran")).json()
+
+    # Ravi's request is older than Kiran's, so it would be tried first if it were still pending.
+    last = client.post("/swap-requests", json=swap_body(meera, z, x, key="meera"))
+
+    assert last.status_code == 201
+    assert last.json()["status"] == "executed"
+    assert status_of(client, ravi_request["id"]) == "expired"
+    assert status_of(client, kiran_request["id"]) == "executed"
+    assert held_offering(db, asha) == y
+    assert held_offering(db, kiran) == z
+    assert held_offering(db, meera) == x
