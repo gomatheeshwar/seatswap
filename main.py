@@ -5,9 +5,14 @@ from fastapi import Depends, FastAPI, HTTPException, Response, status
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cycles import SwapEdge, find_cycle
 from db import get_connection
 
 app = FastAPI(title="SeatSwap")
+
+# The most students one swap may involve. It bounds how far the cycle search looks, so each
+# request stays fast however many are pending; a longer cycle is simply left pending.
+MAX_CYCLE_LENGTH = 5
 
 
 class InputModel(BaseModel):
@@ -364,11 +369,20 @@ def create_swap_request(
 ) -> SwapRequest:
     # One transaction: if anything below fails, no request is saved and no registration moves.
     with conn.transaction():
-        # Lock both offerings, lowest id first: the same order everywhere, so no deadlocks.
-        # From here on, every request involving these two offerings runs one at a time, so
-        # two opposite requests can't miss each other and a pending one can't be claimed twice.
-        for offering_id in sorted((swap.from_offering_id, swap.to_offering_id)):
-            conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (offering_id,))
+        # Lock every offering of the course, lowest id first: the same order everywhere, so no
+        # deadlocks. A cycle can pass through any offering of the course, so from here on every
+        # swap request in this course runs one at a time: two requests that close the same
+        # cycle can't miss each other, and a pending request can't be used by two cycles.
+        # (An offering's course never changes, so reading it before locking is safe.)
+        conn.execute(
+            """
+            SELECT 1 FROM offerings
+            WHERE course_id = (SELECT course_id FROM offerings WHERE id = %s)
+            ORDER BY id
+            FOR UPDATE
+            """,
+            (swap.from_offering_id,),
+        )
 
         # Check the key before validating. A retry must get the original answer back, even if
         # the swap has executed since and the student no longer holds from_offering.
@@ -428,7 +442,8 @@ def create_swap_request(
             # A request with the same key but other offerings was saved since our lookup.
             return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
 
-        executed = execute_matching_swap(conn, swap, request_id=row[0])
+        new_edge = SwapEdge(row[0], swap.from_offering_id, swap.to_offering_id)
+        executed = execute_cycle(conn, course_id=held[0], new=new_edge)
 
     return SwapRequest(
         id=row[0], status="executed" if executed else "pending", **swap.model_dump()
@@ -445,54 +460,65 @@ def move_registration(conn: psycopg.Connection, student_id: int, from_id: int, t
         raise RuntimeError(f"student {student_id} no longer holds offering {from_id}")
 
 
-def execute_matching_swap(
-    conn: psycopg.Connection, swap: SwapRequestCreate, request_id: int
-) -> bool:
-    """Swap with the oldest pending opposite request, if there is one.
+def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bool:
+    """Run the shortest swap cycle that includes the new request, if there is one.
 
-    The caller must hold the locks on both offerings.
+    Every student in the cycle moves along their request, all in the caller's transaction:
+    either everyone moves or, if anything fails, nobody does. The caller must hold the locks
+    on every offering of the course.
     """
-    candidates = conn.execute(
+    # Expire requests whose student no longer holds the offering they offered (they dropped
+    # it, or swapped out of it another way). Such a request could never run, and leaving it
+    # in the graph would let the search build a cycle that can't be carried out.
+    conn.execute(
         """
-        SELECT id, student_id FROM swap_requests
-        WHERE status = 'pending' AND from_offering_id = %s AND to_offering_id = %s
-        ORDER BY created_at, id
+        UPDATE swap_requests AS s SET status = 'expired', updated_at = now()
+        FROM offerings AS o
+        WHERE o.id = s.from_offering_id AND o.course_id = %s AND s.status = 'pending'
+          AND NOT EXISTS (
+              SELECT 1 FROM registrations AS r
+              WHERE r.student_id = s.student_id AND r.offering_id = s.from_offering_id
+          )
         """,
-        (swap.to_offering_id, swap.from_offering_id),
+        (course_id,),
+    )
+
+    # Every request still pending in this course, oldest first (find_cycle relies on the order).
+    rows = conn.execute(
+        """
+        SELECT s.id, s.student_id, s.from_offering_id, s.to_offering_id
+        FROM swap_requests AS s
+        JOIN offerings AS o ON o.id = s.from_offering_id
+        WHERE o.course_id = %s AND s.status = 'pending'
+        ORDER BY s.created_at, s.id
+        """,
+        (course_id,),
     ).fetchall()
+    student_of = {request_id: student_id for request_id, student_id, _, _ in rows}
+    pending = [SwapEdge(request_id, from_id, to_id) for request_id, _, from_id, to_id in rows]
 
-    for partner_request_id, partner_id in candidates:
-        # Check, then act. Safe here because we hold both offering locks: no register, drop
-        # or other swap on these offerings can change anything in between.
-        partner_holds = conn.execute(
-            "SELECT 1 FROM registrations WHERE student_id = %s AND offering_id = %s",
-            (partner_id, swap.to_offering_id),
-        ).fetchone()
-        if partner_holds is None:
-            # The partner left to_offering after asking, so this request can never run.
-            conn.execute(
-                "UPDATE swap_requests SET status = 'expired', updated_at = now() WHERE id = %s",
-                (partner_request_id,),
-            )
-            continue
+    cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
+    if cycle is None:
+        return False
 
-        # The swap itself. Seat counts don't change: each offering loses one student and
-        # gains one, so no seat is ever free for a third student to take.
-        move_registration(conn, swap.student_id, swap.from_offering_id, swap.to_offering_id)
-        move_registration(conn, partner_id, swap.to_offering_id, swap.from_offering_id)
+    # The swap itself. Every offering in the cycle loses one student and gains one, so seat
+    # counts never change and no seat is ever free for a student outside the cycle to take.
+    for edge in cycle:
+        move_registration(
+            conn, student_of[edge.request_id], edge.from_offering, edge.to_offering
+        )
 
-        marked = conn.execute(
-            """
-            UPDATE swap_requests SET status = 'executed', updated_at = now()
-            WHERE id IN (%s, %s) AND status = 'pending'
-            """,
-            (request_id, partner_request_id),
-        ).rowcount
-        if marked != 2:
-            raise RuntimeError("a swap request changed while its offerings were locked")
-        return True
-
-    return False
+    request_ids = [edge.request_id for edge in cycle]
+    marked = conn.execute(
+        """
+        UPDATE swap_requests SET status = 'executed', updated_at = now()
+        WHERE id = ANY(%s) AND status = 'pending'
+        """,
+        (request_ids,),
+    ).rowcount
+    if marked != len(cycle):
+        raise RuntimeError("a swap request changed while its offerings were locked")
+    return True
 
 
 @app.get(
