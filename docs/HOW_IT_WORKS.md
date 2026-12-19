@@ -1,12 +1,12 @@
 # How SeatSwap Works
 
-This guide explains the SeatSwap code as it stands at the end of Week 1, plus the first Week 2 work: concurrency
-tests and the drop fix they led to. Read it with the code open beside it.
-Line references like `main.py:193` point to the exact place being described.
+This guide explains the SeatSwap code as it stands at the end of Week 2: register and drop, concurrency tests,
+and atomic two-way swaps. Read it with the code open beside it.
+Line references like `main.py:212` point to the exact place being described.
 
 **How to use this guide:** read one section, then go and look at the code it describes. If any sentence doesn't
-make sense, write your question down: that's the part we'll go over together. Section 8 has things to try
-yourself, and section 10 lists the questions you should be able to answer in an interview.
+make sense, write your question down: that's the part we'll go over together. Section 9 has things to try
+yourself, and section 11 lists the questions you should be able to answer in an interview.
 
 ## Contents
 
@@ -16,11 +16,12 @@ yourself, and section 10 lists the questions you should be able to answer in an 
 4. [Connecting to the database: `db.py`](#4-connecting-to-the-database-dbpy)
 5. [The API: `main.py`](#5-the-api-mainpy)
 6. [Transactions, savepoints, and locks](#6-transactions-savepoints-and-locks)
-7. [The tests](#7-the-tests)
-8. [Try it yourself](#8-try-it-yourself)
-9. [Known gaps (honest list)](#9-known-gaps-honest-list)
-10. [Glossary and interview questions](#10-glossary-and-interview-questions)
-11. [Decisions log](#11-decisions-log)
+7. [Two-way swaps](#7-two-way-swaps)
+8. [The tests](#8-the-tests)
+9. [Try it yourself](#9-try-it-yourself)
+10. [Known gaps (honest list)](#10-known-gaps-honest-list)
+11. [Glossary and interview questions](#11-glossary-and-interview-questions)
+12. [Decisions log](#12-decisions-log)
 
 ---
 
@@ -32,7 +33,8 @@ and one of you has no seat.
 
 SeatSwap's goal is to make the swap **atomic**: the whole exchange happens, or none of it does, and no outsider can
 take a seat in the middle. Week 1 built the foundation: students, courses, offerings (sections), and
-register/drop done safely. Swaps come in Week 2.
+register/drop done safely. Week 2 added concurrency tests and atomic two-way swaps (section 7). Multi-party swaps
+come in Week 3.
 
 ### The pieces
 
@@ -199,17 +201,20 @@ erDiagram
 **`swap_status`**: an **enum**, a type that only allows the listed values: `pending`, `executed`, `cancelled`,
 `expired`. A typo like `'excuted'` is rejected.
 
-**`swap_requests`**: not used yet (Week 2). Each row means "I hold `from_offering`, I want `to_offering`".
+**`swap_requests`**: used by the swap endpoints (section 7). Each row means "I hold `from_offering`, I want
+`to_offering`".
 * `idempotency_key TEXT NOT NULL UNIQUE`: the client attaches a unique key to each request. If the network fails
   and the client sends the same request again, the second insert breaks the UNIQUE rule, so the request can't be
   applied twice. *Bug prevented:* double execution on retry.
 * `CHECK (from_offering_id <> to_offering_id)`: you can't ask to swap a section for itself.
 
-**Indexes** (the last two lines) work like a book's index: they let PostgreSQL find rows without scanning the
-whole table.
-* `idx_swap_pending` speeds up "find pending requests from offering X to offering Y", which swap matching will
-  need constantly.
+**Indexes** (the last lines of the file) work like a book's index: they let PostgreSQL find rows without
+scanning the whole table.
+* `idx_swap_pending` speeds up "find pending requests from offering X to offering Y", which swap matching does
+  on every request.
 * `idx_registrations_offering` speeds up "who is in offering X?".
+* `uq_swap_one_pending` is a *unique* index, so it's also a rule: one pending swap request per student per
+  offering given up. Section 7.5 explains it.
 
 ---
 
@@ -298,7 +303,7 @@ So: **one request = one connection = one transaction.** A request either fully h
 
 ### 5.3 Endpoints for creating things: "let the database decide"
 
-`POST /students` (`main.py:81`), `POST /courses` (`main.py:111`), and `POST /offerings` (`main.py:145`) all follow
+`POST /students` (`main.py:100`), `POST /courses` (`main.py:130`), and `POST /offerings` (`main.py:164`) all follow
 one pattern:
 
 ```sql
@@ -327,7 +332,7 @@ so the failed statement is cleanly undone (section 6.2 explains why).
 `raise HTTPException(...) from None`: `from None` hides the original database error from the error printout.
 It's tidiness only.
 
-### 5.4 `POST /registrations`: register (`main.py:193`)
+### 5.4 `POST /registrations`: register (`main.py:212`)
 
 Step by step:
 
@@ -370,7 +375,7 @@ sequenceDiagram
     F-->>C: 201 Created + JSON
 ```
 
-### 5.5 `DELETE /registrations/{id}`: drop (`main.py:258`)
+### 5.5 `DELETE /registrations/{id}`: drop (`main.py:277`)
 
 1. Look up the registration's `offering_id`. If it's missing: `404`.
 2. Inside a transaction block:
@@ -386,7 +391,7 @@ order everywhere prevents deadlocks (section 6.4).
 
 Why give the seat back last? An earlier version gave it back *before* the delete, and undid that if the delete
 found nothing. When two drops of the same registration raced for the offering's last seat, the second one
-computed `0 - 1`, the CHECK constraint refused it, and the client got a 500. Section 9 has the full story.
+computed `0 - 1`, the CHECK constraint refused it, and the client got a 500. Section 10 has the full story.
 
 `204 No Content` means "success, nothing to send back".
 
@@ -416,7 +421,7 @@ psycopg's `with conn.transaction():` behaves in one of two ways:
 Both cases happen in this project:
 * In `create_registration`, the block is the first thing the request does, so it's a real `BEGIN ... COMMIT`.
 * In `drop_registration`, the SELECT runs first and has already started a transaction, so the block is a savepoint.
-* In the **tests**, every request runs inside the test's own outer transaction (section 7), so these blocks are
+* In the **tests**, every request runs inside the test's own outer transaction (section 8), so these blocks are
   always savepoints. That's why the test can keep querying after a failed request.
 
 **Why use the block at all, if the whole request rolls back on error anyway?** Honestly, in the running app the
@@ -471,16 +476,171 @@ re-registering for the same offering at the same moment could then deadlock:
 
 That's why drop starts with `SELECT ... FOR UPDATE` on the offering, even though it never uses the result.
 
-This becomes essential in Week 2. A swap touches **two** offerings, and two swaps between the same pair could lock
-them in opposite orders. The usual fix is to lock in a fixed order, for example ascending `id`.
+This matters even more for swaps (section 7). A swap touches **two** offerings, and two swaps between the same
+pair (X→Y and Y→X) would lock them in opposite orders if each locked its own `from` first. So every swap locks
+both offerings in ascending `id` order, whichever direction it goes.
 
 ---
 
-## 7. The tests
+## 7. Two-way swaps
 
-Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 34 tests in 5 files.
+Asha holds offering X and wants Y. Ravi holds Y and wants X. This section explains how SeatSwap swaps them
+atomically. The code is `create_swap_request` (`main.py:362`) and `execute_matching_swap` (`main.py:448`).
 
-### 7.1 `tests/conftest.py`: shared setup
+### 7.1 The key idea: a swap never frees a seat
+
+The whole swap is two updates:
+
+```sql
+UPDATE registrations SET offering_id = Y WHERE student_id = Asha AND offering_id = X;
+UPDATE registrations SET offering_id = X WHERE student_id = Ravi AND offering_id = Y;
+```
+
+`seats_taken` never changes: X loses Asha and gains Ravi, and Y loses Ravi and gains Asha. That gives two
+properties:
+* **No seat is ever free**, not even for a moment, so there is no window for a third student. That's the FFCS
+  problem this project exists to solve.
+* **Full offerings can swap**, which is the normal case in FFCS.
+
+Compare it with "drop X, then register Y", which is how FFCS works today. The drop frees a seat that anyone can
+take. And if both offerings are full, the register fails because Y is still full, so the swap can never work
+that way at all.
+
+### 7.2 The API
+
+```text
+POST /swap-requests   {"student_id", "from_offering_id", "to_offering_id", "idempotency_key"}
+GET  /swap-requests/{id}
+```
+
+A swap request means "I hold `from`, I want `to`". `POST` answers with the request, including its `status`:
+
+| Answer | When |
+|---|---|
+| `201`, status `pending` | Saved; nobody is waiting to go the other way yet |
+| `201`, status `executed` | Saved and swapped straight away with a waiting opposite request |
+| `200` | A retry: this idempotency key was already used for the same request, so the stored one comes back |
+| `409` | The student doesn't hold `from`, already has a pending request from it, or the key was used for a *different* request |
+| `400` | `to` doesn't exist or is in a different course |
+| `422` | Invalid input, including `from == to` and any attempt to set `status` |
+
+A request moves through these statuses:
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST, no match yet
+    [*] --> executed: POST, matched at once
+    pending --> executed: an opposite request arrives
+    pending --> expired: matched, but the student had left from_offering
+    pending --> cancelled: (not built yet)
+```
+
+`GET` lets a student whose request was `pending` check later whether it went through.
+
+### 7.3 What `POST /swap-requests` does, step by step
+
+Everything below runs in **one transaction**. If any step fails, no request is saved and no registration moves.
+
+1. **Lock both offerings, lowest id first** (`SELECT ... FOR UPDATE`). From here on, every request involving
+   these two offerings runs one at a time.
+2. **Look up the idempotency key.** If it was used before: the same request gets the stored one back (`200`); a
+   different request gets `409`. This comes *before* validation on purpose. If Asha's request has executed and
+   her app retries it, she no longer holds X. Validating first would answer "you don't hold X" (`409`) to a
+   request that actually succeeded.
+3. **Validate**: the student holds `from`, and `to` exists and is in the same course.
+4. **Insert** the request as `pending`. `ON CONFLICT (idempotency_key) DO NOTHING` covers two copies of the
+   same request racing. The partial unique index (section 7.5) turns a second pending request into `409`.
+5. **Look for a match** (`execute_matching_swap`): pending requests going the other way (Y→X), oldest first.
+   For each one:
+   * Does the partner still hold Y? If not, mark that request `expired` and try the next one.
+   * If yes, move both registrations (`move_registration`, `main.py:438`), mark both requests `executed`, and
+     stop.
+
+Step 5 **checks, then acts**: "does the partner still hold Y?", then "move them". In section 6.3, splitting the
+check from the act was exactly the bug. Here it's safe, because both offering locks are held from the check to
+the act, so no register, drop or other swap on X or Y can change anything in between. The rule isn't "never
+check then act". It's **never let the state change between the check and the act**.
+
+`move_registration` and the "mark both executed" step also check that they changed exactly the rows they
+expected (one registration each, two requests). If not, they raise an error and the whole transaction rolls
+back. With the locks in place that can't happen, but if a future change breaks the locking, the result is a loud
+error instead of a half-done swap.
+
+Here are Asha and Ravi submitting at the same moment:
+
+```mermaid
+sequenceDiagram
+    participant A as Asha (X→Y)
+    participant P as PostgreSQL
+    participant R as Ravi (Y→X)
+    A->>P: lock X, lock Y
+    R->>P: lock X ... waits for Asha
+    A->>P: insert request (pending), no opposite request found
+    A->>P: COMMIT (locks released)
+    P-->>R: lock X, lock Y granted
+    R->>P: insert request, finds Asha's committed request
+    R->>P: move both registrations, mark both executed
+    R->>P: COMMIT
+```
+
+### 7.4 What the locks prevent
+
+| Problem | Without the locks | How the locks fix it |
+|---|---|---|
+| **Missed match** | Asha and Ravi submit together. Neither can see the other's uncommitted request, so both stay `pending` forever. Nothing crashes; the bug is silent. | The second request waits, then sees the first one's committed request and matches it. |
+| **Double claim** | Ravi and Meera (both Y→X) find Asha's pending request at the same time, and both try to swap with her. | They run one at a time, so the second sees Asha's request is already `executed`. |
+| **Deadlock** | Two swaps, or a swap and a register, lock rows in different orders. | Every operation locks offerings first, lowest id first (section 6.4). Swaps touch two offerings, so the "lowest id first" part matters here. |
+| **Retry during a swap** | Two copies of one request both miss the key lookup; the second then fails validation because the first already swapped. | The lookup happens after the locks, so the second copy sees the first one's result. |
+
+The trade-off: a swap briefly blocks registrations into X and Y while it holds the locks. It's a few
+milliseconds per swap, and in return the system is simple and correct. Week 4's load tests will measure the
+actual cost.
+
+### 7.5 One pending request per offering: the partial unique index
+
+```sql
+CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offering_id)
+    WHERE status = 'pending';
+```
+
+A normal `UNIQUE` applies to every row. A **partial** unique index only counts rows that match its `WHERE`.
+Here, a student can't have two *pending* requests giving up the same offering, so two of their requests can
+never both execute. Finished requests (`executed`, `cancelled`, `expired`) stay as history and don't block new
+ones. Without the `WHERE`, an old expired X→Y request would stop Asha from ever asking to swap X again.
+
+A student holds one offering per course, so in practice this means one pending swap per course. The one gap is
+in section 10.
+
+### 7.6 How the swap is tested
+
+`tests/test_swap_requests.py` sends one request at a time and checks the logic:
+* the index rules, directly in SQL;
+* creating and reading requests, retries with the same key, and every validation error;
+* matching: a swap between two **full** offerings (seat counts stay at 1 and 1), same-direction requests not
+  matching, the oldest request matched first, a stale partner expired and skipped, and a retry after the swap
+  not swapping anyone back.
+
+`tests/test_concurrency.py` checks behavior under real concurrency (how it works is in section 8.3). Each test
+was also run with the offering locks **removed**, to see what it really guards:
+
+| Test | With the locks | Without the locks | What it really guards |
+|---|---|---|---|
+| `test_outsiders_cannot_take_a_seat_during_a_swap`: two full offerings swap while 20 outsiders try to register | Swap executed, all 20 outsiders get 409, seats stay 1 and 1 | Still passes | The design: a swap never frees a seat. It would catch a switch to drop-then-register. |
+| `test_opposite_requests_never_miss_each_other`: 10 students go X→Y and 10 go Y→X at once | All 20 executed | **Failed every run** (1–2 requests got 500) | The locks. Without them, two requests claim the same partner. |
+| `test_simultaneous_retries_apply_the_swap_once`: one request sent 20 times at once | One 201, nineteen 200s, one swap | Still passed | That retries never apply twice. It is weak at catching the lock-before-lookup order, because that timing window is tiny. |
+
+Without the locks, the 500s were not corrupted data. `move_registration` found that a partner had already been
+moved, raised an error, and the transaction rolled back. The database stayed correct even with the main
+protection removed: defense in depth again.
+
+---
+
+## 8. The tests
+
+Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 61 tests in 6
+files. The full run takes about a minute, mostly the concurrency tests.
+
+### 8.1 `tests/conftest.py`: shared setup
 
 pytest automatically loads `conftest.py`. Its **fixtures** are setup functions that a test requests just by
 naming them as a parameter (`def test_x(client, db):`).
@@ -516,7 +676,7 @@ app.dependency_overrides[get_db] = lambda: db
 **`course_id` / `student_id` fixtures** insert one row directly with SQL, for tests that need an existing course
 or student.
 
-### 7.2 Which bug each test group guards against
+### 8.2 Which bug each test group guards against
 
 | Tests | Bug it would catch |
 |---|---|
@@ -534,7 +694,10 @@ or student.
 `@pytest.mark.parametrize` runs one test function several times with different inputs. That's why
 `test_invalid_student_is_not_inserted`, with 4 invalid payloads, shows up as 4 separate tests.
 
-### 7.3 `tests/test_concurrency.py`: many requests at once
+The swap tests (`tests/test_swap_requests.py` and the swap tests in `tests/test_concurrency.py`) are described
+in section 7.6.
+
+### 8.3 `tests/test_concurrency.py`: many requests at once
 
 The tests above can't test locking. They use one connection, and locks only matter between *different*
 connections. Other connections also can't see uncommitted data. So this file works differently:
@@ -554,24 +717,29 @@ time: up to 27 students got into a 5-seat offering.
 never hits the bad timing, because one drop finishes before the others have even connected. So the test
 **forces** it: a separate connection holds the offering's row lock (`FOR UPDATE`), the test waits until
 `pg_stat_activity` shows all 20 requests queued behind that lock, and only then releases it. This reproduced
-the bug in section 9.
+the bug in section 10.
 
 Lesson: a race test that relies on luck can pass while the bug is still there. Holding a lock to force the worst
 timing makes the test deterministic.
 
-### 7.4 What the tests do **not** prove
+### 8.4 What the tests do **not** prove
 
 * The register race depends on timing, so a pass lowers the risk rather than proving correctness. The CHECK
   constraint is the backup.
-* No test yet races a register against a drop, and swaps don't exist yet.
+* No test races a register against a drop.
+* The simultaneous-retries swap test passes even without the offering locks, so it doesn't prove that the
+  idempotency key is looked up after the locks (section 7.6). Proving that would need the forced-timing trick.
+* The swap tests that run one request at a time share one transaction, so every request gets the same
+  `created_at` (PostgreSQL's `now()` is the transaction's start time). The "oldest first" test is really decided
+  by the `id` tie-breaker. In the running app each request is its own transaction, so `created_at` differs.
 
 ---
 
-## 8. Try it yourself
+## 9. Try it yourself
 
 All commands are for PowerShell, run from the project folder (the one that contains `main.py`).
 
-### 8.1 Run the API and click around
+### 9.1 Run the API and click around
 
 ```powershell
 .venv\Scripts\python.exe -m uvicorn main:app --reload
@@ -585,11 +753,21 @@ All commands are for PowerShell, run from the project folder (the one that conta
   4. `POST /registrations` with the student id and offering id → `201`.
   5. Send step 4 again → `409`. Read the message: which rule caught it?
   6. Send a student with `"name": "   "` → `422`. Which `InputModel` setting caught it?
+* Then try a swap. Your offering from step 3 has capacity 1 and is now full.
+  1. Create a second student (Ravi) and a second offering of the same course: `"faculty_name": "Dr. Iyer"`,
+     same slot, `"capacity": 1`. Register Ravi in it. Both offerings are now full.
+  2. `POST /swap-requests` for Asha, from her offering to Ravi's, with `"idempotency_key": "asha-1"` →
+     `201`, status `pending`.
+  3. `POST /swap-requests` for Ravi, the other way, with `"idempotency_key": "ravi-1"` → `201`, status
+     `executed`. `GET /swap-requests/{id}` for Asha's request now says `executed` too.
+  4. Send step 2 again, unchanged → `200` and `executed`. Why doesn't this swap Asha back?
+  5. Send step 2 with the same key but Ravi's `student_id` → `409`. Why is that better than returning the
+     stored request?
 * Stop the server with `Ctrl + C`.
 
 Unlike the tests, this writes to the **real** `seatswap` database, and the rows stay there.
 
-### 8.2 Look at the rows in the database
+### 9.2 Look at the rows in the database
 
 ```powershell
 & "C:\Program Files\PostgreSQL\17\bin\psql.exe" -U postgres -d seatswap
@@ -609,7 +787,7 @@ UPDATE offerings SET seats_taken = capacity + 1;
 ```
 That's the CHECK constraint protecting you, with no Python involved at all.
 
-### 8.3 Break-it exercises
+### 9.3 Break-it exercises
 
 Do these on a throwaway Git branch so you can't damage the real code:
 ```powershell
@@ -645,6 +823,16 @@ connection" case from section 6.2.
 blocks the duplicate, but nothing turns the error into a 409, so the client would get a 500.
 </details>
 
+**Exercise D.** In `create_swap_request`, replace the two-line `for` loop that locks both offerings with `pass`.
+Then run only the concurrency tests: `.venv\Scripts\python.exe -m pytest tests/test_concurrency.py`.
+<details><summary>Answer</summary>
+
+`test_opposite_requests_never_miss_each_other` fails, usually with one or two 500s among the 20 responses. Two
+requests claimed the same partner. The second one's `move_registration` found the partner already moved,
+raised an error, and its transaction rolled back. The other two swap tests still pass (section 7.6 explains
+why). Run it a few times: the count of 500s changes from run to run, because it depends on timing.
+</details>
+
 When you're done:
 ```powershell
 git restore main.py
@@ -654,12 +842,12 @@ git branch -D break-it
 
 ---
 
-## 9. Known gaps (honest list)
+## 10. Known gaps (honest list)
 
 Know these. An interviewer will respect you for naming them yourself.
 
-1. **Concurrency is only partly tested.** Register-vs-register and drop-vs-drop are tested (section 7.3).
-   Register-vs-drop and swaps are not yet.
+1. **Concurrency is mostly tested.** Register-vs-register, drop-vs-drop (section 8.3) and swaps (section 7.6)
+   are tested. A register racing a drop is not, and section 8.4 lists the weak spots.
 
 2. **Fixed: two simultaneous drops of the same registration returned 500.** Say an offering had
    `seats_taken = 1` and the same registration was dropped twice at once, with the old drop code:
@@ -675,16 +863,24 @@ Know these. An interviewer will respect you for naming them yourself.
 
 3. **`swap_requests` trusts the application on two rules.** The schema doesn't force `from_offering` and
    `to_offering` to be in the same course, and it doesn't check that the student actually holds `from_offering`.
-   Both must be checked when a swap is executed, because a student may have dropped the course since asking.
+   `POST /swap-requests` checks both when a request is created, and the swap checks again that the partner still
+   holds their offering at execution time (section 7.3). A raw SQL insert could still break them.
 
-4. **No GET endpoints.** You can't read data through the API yet, only through psql or the tests.
+4. **Few GET endpoints.** Only swap requests can be read through the API (`GET /swap-requests/{id}`).
+   Everything else is visible only through psql or the tests.
 
-5. **FFCS slot clashes aren't modeled.** Two courses in the same time slot aren't detected. This is deliberately
+5. **No cancel yet, and drop doesn't touch pending requests.** A student can't withdraw a pending swap request.
+   And if Asha has a pending X→Y request, then drops X and registers for Z in the same course, she can also make
+   a pending Z→Y request. The old X→Y request can't execute (the swap checks she still holds X), so it's marked
+   `expired` when someone tries to match it, but until then it sits there as `pending`. Cancelling pending
+   requests when a student drops would close this gap, and belongs with the cancel feature.
+
+6. **FFCS slot clashes aren't modeled.** Two courses in the same time slot aren't detected. This is deliberately
    out of scope.
 
 ---
 
-## 10. Glossary and interview questions
+## 11. Glossary and interview questions
 
 ### Glossary
 
@@ -704,6 +900,10 @@ Know these. An interviewer will respect you for naming them yourself.
 | Dependency injection | The framework hands your function what it needs (e.g. a connection) instead of the function creating it |
 | Fixture | pytest setup code a test requests by naming it as a parameter |
 | SQL injection | An attack where input is run as SQL; prevented by `%s` placeholders |
+| Idempotency key | A unique value the client sends with a request, so a retry can be recognized and answered with the original result |
+| Partial unique index | A UNIQUE rule that only counts rows matching a `WHERE`, such as "only pending requests" |
+| `SELECT ... FOR UPDATE` | Reads a row and takes the same lock an UPDATE would, without changing anything |
+| Stale request | A pending request that can no longer run because the student left the offering they offered |
 
 ### Questions you should be able to answer
 
@@ -735,21 +935,42 @@ Try answering out loud before reading the model answer.
    fresh from `schema.sql`. The API uses the same connection through FastAPI's dependency override.
 
 7. **What do your tests not cover?**
-   A register racing a drop, and swaps. Then explain how the concurrency tests work: one connection per request
-   on committed data, and a held lock to force the worst timing (section 7.3).
+   A register racing a drop, and the lock-before-lookup order for retries (section 8.4). Then explain how the
+   concurrency tests work: one connection per request on committed data, and a held lock to force the worst
+   timing (section 8.3).
 
 8. **How do you keep the database password out of the code?**
    It lives in `.env`, which is git-ignored. `python-dotenv` loads it into environment variables, which psycopg
    reads automatically.
 
 9. **Tell me about a bug you found.**
-   Two simultaneous drops of the same registration returned 500 (section 9, gap #2). I found it by reasoning,
+   Two simultaneous drops of the same registration returned 500 (section 10, gap #2). I found it by reasoning,
    wrote a test that forced the bad timing by holding a row lock, watched 19 of 20 requests fail, then fixed it
    by giving the seat back only after the delete succeeded.
 
+10. **How does a swap stop a third student from taking a seat?**
+    The swap never frees a seat. It moves both registrations in one transaction and never changes `seats_taken`,
+    so there is no moment when either offering has room. It also works when both offerings are full, which
+    drop-then-register never could.
+
+11. **Two opposite swap requests arrive at the same moment. How do you make sure they match?**
+    Both lock the two offerings first, lowest id first, so they run one after the other. The second one then
+    sees the first one's committed request and matches it. Searching before locking would let both find
+    nothing and stay pending forever, with no error to show it.
+
+12. **What happens if a client retries a swap request?**
+    The idempotency key is looked up first. The same request gets the stored one back (`200`), even if the swap
+    has executed since. The same key with a different request gets `409`, because returning the stored request
+    would silently tell the client a request it never made was saved.
+
+13. **You check "does the partner still hold the offering?" and then act on it. Isn't that a race?**
+    Only if the state can change in between. Both offering locks are held from the check to the act, so no
+    register, drop or swap on those offerings can run in the middle. The checks on how many rows each update
+    changed are a backstop: if the locking ever broke, the swap would fail and roll back instead of half-running.
+
 ---
 
-## 11. Decisions log
+## 12. Decisions log
 
 Each entry records a design choice, the alternatives considered, and **why** it was chosen. From Week 2 on, you
 make the choice and write the reason in your own words.
