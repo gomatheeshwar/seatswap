@@ -1,6 +1,7 @@
 # How SeatSwap Works
 
-This guide explains the SeatSwap code as it stands at the end of Week 1. Read it with the code open beside it.
+This guide explains the SeatSwap code as it stands at the end of Week 1, plus the first Week 2 work: concurrency
+tests and the drop fix they led to. Read it with the code open beside it.
 Line references like `main.py:193` point to the exact place being described.
 
 **How to use this guide:** read one section, then go and look at the code it describes. If any sentence doesn't
@@ -373,13 +374,19 @@ sequenceDiagram
 
 1. Look up the registration's `offering_id`. If it's missing: `404`.
 2. Inside a transaction block:
-   * **Lock the offering first** by giving the seat back: `UPDATE offerings SET seats_taken = seats_taken - 1`.
-   * Then delete the registration.
-   * If the delete finds nothing, another request dropped it while we waited for the lock. We raise `404`
-     **inside** the block, so our seat give-back is undone too.
+   * **Lock the offering first**: `SELECT 1 FROM offerings WHERE id = %s FOR UPDATE`. `FOR UPDATE` takes the
+     same row lock an UPDATE would, without changing anything. The result is never used: the lock is the point.
+   * Delete the registration.
+   * If the delete finds nothing, another request dropped it while we waited for the lock: `404`.
+   * Only now, knowing this request really removed the registration, give the seat back:
+     `UPDATE offerings SET seats_taken = seats_taken - 1`.
 
 Why the offering first? Register also touches the offering first, then the registration. Keeping the same
 order everywhere prevents deadlocks (section 6.4).
+
+Why give the seat back last? An earlier version gave it back *before* the delete, and undid that if the delete
+found nothing. When two drops of the same registration raced for the offering's last seat, the second one
+computed `0 - 1`, the CHECK constraint refused it, and the client got a 500. Section 9 has the full story.
 
 `204 No Content` means "success, nothing to send back".
 
@@ -452,6 +459,18 @@ A **deadlock** happens when two transactions wait for each other forever:
 The standard cure is to **always lock rows in the same order**. Register and drop both lock the **offering** row
 first, then touch the **registration** row. Two requests can wait on each other, but never in a circle.
 
+A concrete case: suppose drop deleted the registration *before* locking the offering. A student dropping and
+re-registering for the same offering at the same moment could then deadlock:
+
+| | Drop | Register |
+|---|---|---|
+| 1 | `DELETE` registration → locks the registration row | |
+| 2 | | `UPDATE offerings` → locks the offering |
+| 3 | | `INSERT` registration → same student and course, so the UNIQUE check waits for the drop |
+| 4 | `UPDATE offerings` → waits for the register | |
+
+That's why drop starts with `SELECT ... FOR UPDATE` on the offering, even though it never uses the result.
+
 This becomes essential in Week 2. A swap touches **two** offerings, and two swaps between the same pair could lock
 them in opposite orders. The usual fix is to lock in a fixed order, for example ascending `id`.
 
@@ -459,7 +478,7 @@ them in opposite orders. The usual fix is to lock in a fixed order, for example 
 
 ## 7. The tests
 
-Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 30 tests in 4 files.
+Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 34 tests in 5 files.
 
 ### 7.1 `tests/conftest.py`: shared setup
 
@@ -515,11 +534,36 @@ or student.
 `@pytest.mark.parametrize` runs one test function several times with different inputs. That's why
 `test_invalid_student_is_not_inserted`, with 4 invalid payloads, shows up as 4 separate tests.
 
-### 7.3 What the tests do **not** prove
+### 7.3 `tests/test_concurrency.py`: many requests at once
 
-Every test sends **one request at a time** on **one connection**. So the locking described in section 6.3 has
-been **reasoned about, not tested**. Testing it needs several connections running at once, which is the first job
-of Week 2 (section 9).
+The tests above can't test locking. They use one connection, and locks only matter between *different*
+connections. Other connections also can't see uncommitted data. So this file works differently:
+
+* The `committed_db` fixture builds a separate `seatswap_concurrency` schema and **commits** its data, so every
+  connection can see it. It drops the schema when the test ends.
+* `own_connection` replaces `get_db`, so every request opens its **own** connection, as in the real app.
+* Each thread makes its own `TestClient`, so requests really run side by side.
+
+**`test_many_students_race_for_limited_seats`**: 50 students register for the same offering at once (1 seat,
+then 5 seats). A `Barrier` holds every thread until all 50 are ready, then releases them together. Exactly
+`capacity` must get 201 and the rest 409, and `seats_taken` must equal the number of registration rows. Run
+against a deliberately broken register (read the count, compare in Python, write the new count), it failed every
+time: up to 27 students got into a 5-seat offering.
+
+**`test_simultaneous_drops_of_one_registration`**: 20 requests drop the same registration. A plain race almost
+never hits the bad timing, because one drop finishes before the others have even connected. So the test
+**forces** it: a separate connection holds the offering's row lock (`FOR UPDATE`), the test waits until
+`pg_stat_activity` shows all 20 requests queued behind that lock, and only then releases it. This reproduced
+the bug in section 9.
+
+Lesson: a race test that relies on luck can pass while the bug is still there. Holding a lock to force the worst
+timing makes the test deterministic.
+
+### 7.4 What the tests do **not** prove
+
+* The register race depends on timing, so a pass lowers the risk rather than proving correctness. The CHECK
+  constraint is the backup.
+* No test yet races a register against a drop, and swaps don't exist yet.
 
 ---
 
@@ -614,19 +658,20 @@ git branch -D break-it
 
 Know these. An interviewer will respect you for naming them yourself.
 
-1. **Concurrency is untested.** Section 6.3 is a reasoned argument; no test runs requests in parallel yet. This is
-   Week 2's first task.
+1. **Concurrency is only partly tested.** Register-vs-register and drop-vs-drop are tested (section 7.3).
+   Register-vs-drop and swaps are not yet.
 
-2. **A real bug, found by reasoning, that concurrency tests should expose: two simultaneous drops of the same
-   registration can return 500.** Say an offering has `seats_taken = 1` and the same registration is dropped twice
-   at once:
-   * Both requests pass the SELECT in step 1.
-   * Request A gives the seat back (count goes to 0), deletes the row, and commits.
-   * Request B was waiting on the lock. Its UPDATE now computes `0 - 1 = -1`, which breaks `CHECK (seats_taken >= 0)`.
-   * That `CheckViolation` isn't caught, so B gets **500** instead of 404.
+2. **Fixed: two simultaneous drops of the same registration returned 500.** Say an offering had
+   `seats_taken = 1` and the same registration was dropped twice at once, with the old drop code:
+   * Both requests passed the SELECT in step 1.
+   * Request A gave the seat back (count went to 0), deleted the row, and committed.
+   * Request B was waiting on the lock. Its UPDATE then computed `0 - 1 = -1`, which broke `CHECK (seats_taken >= 0)`.
+   * That `CheckViolation` wasn't caught, so B got **500** instead of 404.
 
-   The data stays correct (the database blocked it), but the API answers wrongly. When `seats_taken` is above 1,
-   the existing "deleted is None → 404" path works. We'll write a test that reproduces this **before** fixing it.
+   The data stayed correct (the database blocked it), but the API answered wrongly. It was found by reasoning,
+   reproduced by `test_simultaneous_drops_of_one_registration` (19 of 20 requests got 500), then fixed by giving
+   the seat back only after the delete succeeds (section 5.5). Found, reproduced, then fixed: that's a good
+   interview story.
 
 3. **`swap_requests` trusts the application on two rules.** The schema doesn't force `from_offering` and
    `to_offering` to be in the same course, and it doesn't check that the student actually holds `from_offering`.
@@ -690,12 +735,17 @@ Try answering out loud before reading the model answer.
    fresh from `schema.sql`. The API uses the same connection through FastAPI's dependency override.
 
 7. **What do your tests not cover?**
-   Real concurrency. Then explain gap #2 in section 9 and how you'd test it: several threads, each with its own
-   connection, racing for the same row.
+   A register racing a drop, and swaps. Then explain how the concurrency tests work: one connection per request
+   on committed data, and a held lock to force the worst timing (section 7.3).
 
 8. **How do you keep the database password out of the code?**
    It lives in `.env`, which is git-ignored. `python-dotenv` loads it into environment variables, which psycopg
    reads automatically.
+
+9. **Tell me about a bug you found.**
+   Two simultaneous drops of the same registration returned 500 (section 9, gap #2). I found it by reasoning,
+   wrote a test that forced the bad timing by holding a row lock, watched 19 of 20 requests fail, then fixed it
+   by giving the seat back only after the delete succeeded.
 
 ---
 

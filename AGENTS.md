@@ -13,7 +13,7 @@ dropping and registering are separate operations. SeatSwap makes the swap atomic
 
 ## Stack
 
-Python, FastAPI, PostgreSQL 17, psycopg or SQLAlchemy, pytest, Locust (load testing).
+Python, FastAPI, PostgreSQL 17, psycopg (raw SQL, no ORM), pytest, Locust (load testing).
 
 ## Environment
 
@@ -39,7 +39,7 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-As of 2026-12-18 (Week 1 done):
+As of 2026-12-19 (Week 1 done; Week 2 concurrency tests done):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -48,15 +48,19 @@ As of 2026-12-18 (Week 1 done):
 (trim strings, reject empty strings and unknown fields); endpoints get a connection through the `DbConn` dependency.
 * Done: `POST /registrations` (register) and `DELETE /registrations/{id}` (drop). Register takes a seat with
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
-savepoint, so a failed insert gives the seat back. Drop gives the seat back and deletes the row together. Both lock the
-offering row first (consistent lock order).
-* Done: 30 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+savepoint, so a failed insert gives the seat back. Drop locks the offering (`SELECT ... FOR UPDATE`), deletes the
+registration, and gives the seat back only if the delete removed a row. Both lock the offering row first (consistent
+lock order).
+* Done: 34 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
-* Not yet proven: behavior under real concurrency. Current tests send one request at a time; the locking is reasoned,
-not tested.
-* Next (Week 2): concurrency tests with many threads racing for the last seat, then the two-way atomic swap.
+* Done: concurrency tests (`tests/test_concurrency.py`). Each request gets its own connection on committed data in a
+throwaway `seatswap_concurrency` schema. 50 threads race to register (checked against a deliberately broken version,
+which it caught). 20 threads drop the same registration, with the timing forced by holding the offering's row lock;
+this reproduced a 500 on simultaneous drops, now fixed.
+* Not yet tested: a register racing a drop, and anything about swaps.
+* Next (Week 2): the two-way atomic swap.
 
 ## Working with the author
 
