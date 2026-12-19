@@ -1,8 +1,9 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import Depends, FastAPI, HTTPException, Response, status
+from psycopg.rows import dict_row
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from db import get_connection
 
@@ -53,6 +54,24 @@ class RegistrationCreate(InputModel):
 class Registration(RegistrationCreate):
     id: int
     course_id: int
+
+
+class SwapRequestCreate(InputModel):
+    student_id: int = Field(gt=0)
+    from_offering_id: int = Field(gt=0)
+    to_offering_id: int = Field(gt=0)
+    idempotency_key: str = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def offerings_differ(self):
+        if self.from_offering_id == self.to_offering_id:
+            raise ValueError("from_offering_id and to_offering_id must be different")
+        return self
+
+
+class SwapRequest(SwapRequestCreate):
+    id: int
+    status: Literal["pending", "executed", "cancelled", "expired"]
 
 
 class ErrorResponse(BaseModel):
@@ -284,4 +303,141 @@ def drop_registration(registration_id: int, conn: DbConn) -> None:
             "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
             (found[0],),
         )
+
+
+SELECT_SWAP_REQUEST = """
+    SELECT id, student_id, from_offering_id, to_offering_id, idempotency_key, status
+    FROM swap_requests
+"""
+
+
+def swap_request_by_id(conn: psycopg.Connection, swap_request_id: int) -> SwapRequest | None:
+    row = (
+        conn.cursor(row_factory=dict_row)
+        .execute(SELECT_SWAP_REQUEST + "WHERE id = %s", (swap_request_id,))
+        .fetchone()
+    )
+    return SwapRequest(**row) if row else None
+
+
+def swap_request_by_key(conn: psycopg.Connection, key: str) -> SwapRequest | None:
+    row = (
+        conn.cursor(row_factory=dict_row)
+        .execute(SELECT_SWAP_REQUEST + "WHERE idempotency_key = %s", (key,))
+        .fetchone()
+    )
+    return SwapRequest(**row) if row else None
+
+
+def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response) -> SwapRequest:
+    """Answer a retry: the same request gets the stored one back; a different one is refused."""
+    if existing.model_dump(include=set(SwapRequestCreate.model_fields)) != request.model_dump():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency key was already used for a different swap request",
+        )
+    response.status_code = status.HTTP_200_OK
+    return existing
+
+
+@app.post(
+    "/swap-requests",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        status.HTTP_200_OK: {
+            "model": SwapRequest,
+            "description": "Retry: this idempotency key was already used; the stored request is returned",
+        },
+        status.HTTP_400_BAD_REQUEST: {
+            "model": ErrorResponse,
+            "description": "to_offering does not exist or is in a different course",
+        },
+        status.HTTP_409_CONFLICT: {
+            "model": ErrorResponse,
+            "description": "Student does not hold from_offering, already has a pending request "
+            "from it, or the idempotency key was used for a different request",
+        },
+    },
+)
+def create_swap_request(
+    swap: SwapRequestCreate, conn: DbConn, response: Response
+) -> SwapRequest:
+    # Check the key before anything else. A retry must get the original answer back, even if
+    # the swap has executed since and the student no longer holds from_offering.
+    existing = swap_request_by_key(conn, swap.idempotency_key)
+    if existing is not None:
+        return replay(existing, swap, response)
+
+    held = conn.execute(
+        "SELECT course_id FROM registrations WHERE student_id = %s AND offering_id = %s",
+        (swap.student_id, swap.from_offering_id),
+    ).fetchone()
+    if held is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Student is not registered in from_offering",
+        )
+
+    target = conn.execute(
+        "SELECT course_id FROM offerings WHERE id = %s", (swap.to_offering_id,)
+    ).fetchone()
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="to_offering does not exist",
+        )
+    if target[0] != held[0]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="to_offering is in a different course",
+        )
+
+    try:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                INSERT INTO swap_requests
+                    (student_id, from_offering_id, to_offering_id, idempotency_key)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING id, status
+                """,
+                (
+                    swap.student_id,
+                    swap.from_offering_id,
+                    swap.to_offering_id,
+                    swap.idempotency_key,
+                ),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        # uq_swap_one_pending: one pending request per student per offering given up.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Student already has a pending swap request from this offering",
+        ) from None
+
+    if row is None:
+        # A request with the same key was saved between our lookup and our insert.
+        return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
+
+    return SwapRequest(id=row[0], status=row[1], **swap.model_dump())
+
+
+@app.get(
+    "/swap-requests/{swap_request_id}",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "model": ErrorResponse,
+            "description": "Swap request does not exist",
+        },
+    },
+)
+def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
+    found = swap_request_by_id(conn, swap_request_id)
+    if found is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Swap request does not exist",
+        )
+    return found
 
