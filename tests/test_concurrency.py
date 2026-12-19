@@ -311,3 +311,143 @@ def test_simultaneous_retries_apply_the_swap_once(committed_db):
     assert len({r.json()["id"] for r in responses}) == 1
     assert (held_offering(db, asha), held_offering(db, ravi)) == (y, x)
     assert db.execute("SELECT count(*) FROM swap_requests").fetchone()[0] == 2
+
+
+# ---------- multi-party swaps ----------
+
+
+def add_sections(db, capacity, count):
+    """One course with `count` offerings of it; return their ids, lowest first."""
+    course_id = db.execute(
+        "INSERT INTO courses (code, title) VALUES ('CS102', 'Data Structures') RETURNING id"
+    ).fetchone()[0]
+    return [
+        db.execute(
+            """
+            INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
+            VALUES (%s, %s, 'B1', %s)
+            RETURNING id
+            """,
+            (course_id, f"Dr. {n}", capacity),
+        ).fetchone()[0]
+        for n in range(count)
+    ]
+
+
+def counts_match(db):
+    """True if every offering's seats_taken equals the number of students actually in it."""
+    wrong = db.execute(
+        """
+        SELECT o.id FROM offerings AS o
+        LEFT JOIN registrations AS r ON r.offering_id = o.id
+        GROUP BY o.id
+        HAVING o.seats_taken <> count(r.id)
+        """
+    ).fetchall()
+    return wrong == []
+
+
+def test_many_three_way_cycles_close_at_once(committed_db):
+    """10 students in each of x, y, z ask x->y, y->z, z->x, all 30 at the same moment.
+
+    There are no opposite requests, so only three-way cycles can execute. Every request
+    must end up executed: none missed, none used twice.
+    """
+    db = committed_db
+    x, y, z = add_sections(db, capacity=10, count=3)
+    students = add_students(db, 30)
+    db.commit()
+    in_x, in_y, in_z = students[:10], students[10:20], students[20:]
+    register_all(in_x, x)
+    register_all(in_y, y)
+    register_all(in_z, z)
+
+    responses = send_together(
+        [("POST", "/swap-requests", swap_body(s, x, y, f"key-{s}")) for s in in_x]
+        + [("POST", "/swap-requests", swap_body(s, y, z, f"key-{s}")) for s in in_y]
+        + [("POST", "/swap-requests", swap_body(s, z, x, f"key-{s}")) for s in in_z]
+    )
+
+    assert Counter(r.status_code for r in responses) == {201: 30}
+    statuses = db.execute("SELECT status, count(*) FROM swap_requests GROUP BY status").fetchall()
+    assert statuses == [("executed", 30)]
+    assert all(held_offering(db, s) == y for s in in_x)
+    assert all(held_offering(db, s) == z for s in in_y)
+    assert all(held_offering(db, s) == x for s in in_z)
+    assert (seats_taken(db, x), seats_taken(db, y), seats_taken(db, z)) == (10, 10, 10)
+
+
+def test_outsiders_cannot_take_a_seat_during_a_three_way_swap(committed_db):
+    db = committed_db
+    x, y, z = add_sections(db, capacity=1, count=3)
+    asha, ravi, meera, *outsiders = add_students(db, 3 + 30)
+    db.commit()
+    for student, offering in ((asha, x), (ravi, y), (meera, z)):
+        register_all([student], offering)
+    setup = TestClient(app)
+    assert setup.post("/swap-requests", json=swap_body(asha, x, y, "asha")).status_code == 201
+    assert setup.post("/swap-requests", json=swap_body(ravi, y, z, "ravi")).status_code == 201
+
+    # Meera closes the cycle while 10 outsiders try for each of x, y and z.
+    swap, *outsider_responses = send_together(
+        [("POST", "/swap-requests", swap_body(meera, z, x, "meera"))]
+        + [
+            ("POST", "/registrations", {"student_id": s, "offering_id": (x, y, z)[n % 3]})
+            for n, s in enumerate(outsiders)
+        ]
+    )
+
+    assert swap.status_code == 201
+    assert swap.json()["status"] == "executed"
+    assert Counter(r.status_code for r in outsider_responses) == {409: 30}
+    assert [held_offering(db, s) for s in (asha, ravi, meera)] == [y, z, x]
+    assert (seats_taken(db, x), seats_taken(db, y), seats_taken(db, z)) == (1, 1, 1)
+    assert counts_match(db)
+
+
+def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
+    """Ravi drops his seat in y while a swap is moving him from y to z.
+
+    The timing is forced: a blocker holds z, so the swap takes x and y and then waits for z.
+    Ravi's drop arrives and waits for y. Then the blocker lets go: the swap moves Ravi to z
+    and commits, and only then does the drop run. The seat must come back to z, where Ravi
+    actually was, not to y.
+    """
+    db = committed_db
+    x, y, z = add_sections(db, capacity=1, count=3)
+    asha, ravi, meera = add_students(db, 3)
+    db.commit()
+    for student, offering in ((asha, x), (ravi, y), (meera, z)):
+        register_all([student], offering)
+    setup = TestClient(app)
+    setup.post("/swap-requests", json=swap_body(asha, x, y, "asha"))
+    setup.post("/swap-requests", json=swap_body(ravi, y, z, "ravi"))
+    ravi_registration = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s", (ravi,)
+    ).fetchone()[0]
+
+    with get_connection() as blocker, ThreadPoolExecutor(max_workers=2) as pool:
+        blocker.execute(
+            "SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (z,)
+        )
+        client = TestClient(app, raise_server_exceptions=False)
+        swap = pool.submit(
+            client.post, "/swap-requests", json=swap_body(meera, z, x, "meera")
+        )
+        wait_until_blocked(db, 1)  # the swap holds x and y, and waits for z
+        drop = pool.submit(
+            TestClient(app, raise_server_exceptions=False).delete,
+            f"/registrations/{ravi_registration}",
+        )
+        wait_until_blocked(db, 2)  # the drop waits for y
+        blocker.commit()  # let the swap finish; the drop runs after it
+
+        assert swap.result().json()["status"] == "executed"
+        assert drop.result().status_code == 204
+
+    assert [held_offering(db, s) for s in (asha, meera)] == [y, x]
+    assert db.execute(
+        "SELECT count(*) FROM registrations WHERE student_id = %s", (ravi,)
+    ).fetchone()[0] == 0
+    assert (seats_taken(db, x), seats_taken(db, y), seats_taken(db, z)) == (1, 1, 0)
+    assert counts_match(db)

@@ -39,7 +39,7 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-As of 2026-12-19 (Week 1 and Week 2 done):
+As of 2026-12-20 (Weeks 1, 2 and 3 done):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -49,9 +49,10 @@ As of 2026-12-19 (Week 1 and Week 2 done):
 * Done: `POST /registrations` (register) and `DELETE /registrations/{id}` (drop). Register takes a seat with
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
 savepoint, so a failed insert gives the seat back. Drop locks the offering (`SELECT ... FOR UPDATE`), deletes the
-registration, and gives the seat back only if the delete removed a row. Both lock the offering row first (consistent
+registration only if it is still in that offering, and gives the seat back only if the delete removed a row; if a
+swap moved the registration meanwhile, it rolls back and retries with the new offering. Both lock the offering row first (consistent
 lock order).
-* Done: 61 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 84 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
@@ -59,17 +60,24 @@ foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so
 throwaway `seatswap_concurrency` schema. 50 threads race to register (checked against a deliberately broken version,
 which it caught). 20 threads drop the same registration, with the timing forced by holding the offering's row lock;
 this reproduced a 500 on simultaneous drops, now fixed.
-* Done: two-way atomic swap. `POST /swap-requests` locks both offerings (lowest id first), checks the idempotency
-key, validates, inserts the request, then swaps with the oldest pending opposite request: it moves both registrations
-and never changes `seats_taken`, so no seat is ever free and full offerings can swap. Stale partners are marked
-`expired`. `GET /swap-requests/{id}` reads a request. A partial unique index allows one pending request per student
+* Done: atomic swaps, two-way and multi-party. `POST /swap-requests` locks every offering of the course (lowest id
+first), checks the idempotency key, validates, and inserts the request. Then it marks stale pending requests in the
+course `expired` (the student no longer holds the offering they offered), and `cycles.find_cycle` (pure Python,
+breadth-first search, unit-tested without a database) finds the shortest cycle of pending requests that includes the
+new one, at most 5 students (`MAX_CYCLE_LENGTH`), oldest requests first among equally short ones. Every student in the
+cycle moves in the same transaction, so all move or none do; `seats_taken` never changes, so no seat is ever free
+and full offerings can swap. A two-way swap is a cycle of length 2. `GET /swap-requests/{id}` reads a request. A partial unique index allows one pending request per student
 per offering given up.
 * Done: swap concurrency tests: a swap of two full offerings while 20 outsiders try to register (all get 409); 10 vs 10
 opposite requests all executed; one request sent 20 times at once applies once. Without the offering locks, the
 10-vs-10 test failed on every run (500s from double-claimed requests).
+* Done: multi-party concurrency tests: 30 requests forming 10 three-way cycles sent at once all execute (with only
+the two-offering locks of Week 2 it failed 3 of 3 runs, 2 to 7 requests getting 500s); 30 outsiders can't get a seat
+during a three-way swap. A forced-timing test reproduced a drop that waited while a swap moved the registration and
+gave the seat back to the wrong offering (wrong counts, so overbooking became possible); now fixed.
 * Not yet: cancelling a pending request (a drop should also cancel the student's pending requests from that
 offering); a test of a register racing a drop.
-* Next (Week 3): multi-party swaps via cycle detection.
+* Next (Week 4): Locust load tests with recorded numbers, README with architecture diagram.
 
 ## Working with the author
 
