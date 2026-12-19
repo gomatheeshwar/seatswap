@@ -180,3 +180,134 @@ def test_simultaneous_drops_of_one_registration(committed_db, other_students):
     assert statuses == {204: 1, 404: DROPPERS - 1}
     assert seats_taken(db, offering_id) == other_students
     assert db.execute("SELECT count(*) FROM registrations").fetchone()[0] == other_students
+
+
+# ---------- swaps ----------
+
+
+def send_together(requests):
+    """Send each (method, url, body) from its own thread, all released at the same moment."""
+    start = Barrier(len(requests), timeout=30)
+
+    def send(request):
+        method, url, body = request
+        client = TestClient(app, raise_server_exceptions=False)
+        start.wait()
+        return client.request(method, url, json=body)
+
+    with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+        return list(pool.map(send, requests))
+
+
+def add_two_sections(db, capacity):
+    """One course with two offerings of it, x and y; return (x, y)."""
+    course_id = db.execute(
+        "INSERT INTO courses (code, title) VALUES ('CS101', 'Python') RETURNING id"
+    ).fetchone()[0]
+    x, y = (
+        db.execute(
+            """
+            INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
+            VALUES (%s, %s, 'A1', %s)
+            RETURNING id
+            """,
+            (course_id, faculty, capacity),
+        ).fetchone()[0]
+        for faculty in ("Dr. Rao", "Dr. Iyer")
+    )
+    return x, y
+
+
+def swap_body(student_id, from_id, to_id, key):
+    return {
+        "student_id": student_id,
+        "from_offering_id": from_id,
+        "to_offering_id": to_id,
+        "idempotency_key": key,
+    }
+
+
+def register_all(students, offering_id):
+    setup = TestClient(app)
+    for student_id in students:
+        response = setup.post(
+            "/registrations", json={"student_id": student_id, "offering_id": offering_id}
+        )
+        assert response.status_code == 201
+
+
+def held_offering(db, student_id):
+    return db.execute(
+        "SELECT offering_id FROM registrations WHERE student_id = %s", (student_id,)
+    ).fetchone()[0]
+
+
+def test_outsiders_cannot_take_a_seat_during_a_swap(committed_db):
+    """The project's main promise: two full offerings swap while 20 others try to get in."""
+    db = committed_db
+    x, y = add_two_sections(db, capacity=1)
+    asha, ravi, *outsiders = add_students(db, 2 + 20)
+    db.commit()
+    register_all([asha], x)
+    register_all([ravi], y)
+    pending = TestClient(app).post("/swap-requests", json=swap_body(asha, x, y, "asha"))
+    assert pending.json()["status"] == "pending"
+
+    # Ravi completes the swap while half the outsiders try for x and half for y.
+    swap, *outsider_responses = send_together(
+        [("POST", "/swap-requests", swap_body(ravi, y, x, "ravi"))]
+        + [
+            ("POST", "/registrations", {"student_id": s, "offering_id": x if n % 2 else y})
+            for n, s in enumerate(outsiders)
+        ]
+    )
+
+    assert swap.status_code == 201
+    assert swap.json()["status"] == "executed"
+    assert Counter(r.status_code for r in outsider_responses) == {409: 20}
+    assert (held_offering(db, asha), held_offering(db, ravi)) == (y, x)
+    assert (seats_taken(db, x), seats_taken(db, y)) == (1, 1)
+    assert db.execute("SELECT count(*) FROM registrations").fetchone()[0] == 2
+
+
+def test_opposite_requests_never_miss_each_other(committed_db):
+    """10 students go x->y and 10 go y->x, all at once: every request must end up executed."""
+    db = committed_db
+    x, y = add_two_sections(db, capacity=10)
+    students = add_students(db, 20)
+    db.commit()
+    in_x, in_y = students[:10], students[10:]
+    register_all(in_x, x)
+    register_all(in_y, y)
+
+    responses = send_together(
+        [("POST", "/swap-requests", swap_body(s, x, y, f"key-{s}")) for s in in_x]
+        + [("POST", "/swap-requests", swap_body(s, y, x, f"key-{s}")) for s in in_y]
+    )
+
+    assert Counter(r.status_code for r in responses) == {201: 20}
+    # A response may say "pending" if a later request matched it, so check the final state.
+    statuses = db.execute("SELECT status, count(*) FROM swap_requests GROUP BY status").fetchall()
+    assert statuses == [("executed", 20)]
+    assert all(held_offering(db, s) == y for s in in_x)
+    assert all(held_offering(db, s) == x for s in in_y)
+    assert (seats_taken(db, x), seats_taken(db, y)) == (10, 10)
+
+
+def test_simultaneous_retries_apply_the_swap_once(committed_db):
+    """The same request sent 20 times at once: one swap, and every copy gets the same answer."""
+    db = committed_db
+    x, y = add_two_sections(db, capacity=1)
+    asha, ravi = add_students(db, 2)
+    db.commit()
+    register_all([asha], x)
+    register_all([ravi], y)
+    TestClient(app).post("/swap-requests", json=swap_body(ravi, y, x, "ravi"))
+
+    responses = send_together([("POST", "/swap-requests", swap_body(asha, x, y, "asha"))] * 20)
+
+    assert Counter(r.status_code for r in responses) == {201: 1, 200: 19}
+    assert {r.json()["status"] for r in responses} == {"executed"}
+    assert len({r.json()["id"] for r in responses}) == 1
+    assert (held_offering(db, asha), held_offering(db, ravi)) == (y, x)
+    assert db.execute("SELECT count(*) FROM swap_requests").fetchone()[0] == 2
