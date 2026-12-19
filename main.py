@@ -271,15 +271,17 @@ def drop_registration(registration_id: int, conn: DbConn) -> None:
     with conn.transaction():
         # Lock the offering row first, the same order create_registration uses,
         # so a register and a drop can never wait on each other in a circle (deadlock).
-        conn.execute(
-            "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
-            (found[0],),
-        )
+        conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (found[0],))
         deleted = conn.execute(
             "DELETE FROM registrations WHERE id = %s RETURNING id", (registration_id,)
         ).fetchone()
         if deleted is None:
             # Another request dropped it while we waited for the lock.
-            # Raising inside the block rolls back the seat we just gave back.
             raise not_found
+        # Give the seat back only now that we know this request removed the registration.
+        # Doing it before the DELETE pushed seats_taken below 0 when two drops raced.
+        conn.execute(
+            "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
+            (found[0],),
+        )
 
