@@ -55,4 +55,9 @@ CREATE TABLE swap_requests (
 );
 
 CREATE INDEX idx_swap_pending ON swap_requests (status, from_offering_id, to_offering_id);
+-- At most one pending request per student per offering they give up. A student holds one offering per
+-- course, so this means one pending swap per course: two pending requests can never both execute.
+-- Only pending rows count; executed, cancelled and expired requests don't block a new one.
+CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offering_id)
+    WHERE status = 'pending';
 CREATE INDEX idx_registrations_offering ON registrations (offering_id);
