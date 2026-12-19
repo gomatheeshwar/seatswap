@@ -362,65 +362,137 @@ def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response
 def create_swap_request(
     swap: SwapRequestCreate, conn: DbConn, response: Response
 ) -> SwapRequest:
-    # Check the key before anything else. A retry must get the original answer back, even if
-    # the swap has executed since and the student no longer holds from_offering.
-    existing = swap_request_by_key(conn, swap.idempotency_key)
-    if existing is not None:
-        return replay(existing, swap, response)
+    # One transaction: if anything below fails, no request is saved and no registration moves.
+    with conn.transaction():
+        # Lock both offerings, lowest id first: the same order everywhere, so no deadlocks.
+        # From here on, every request involving these two offerings runs one at a time, so
+        # two opposite requests can't miss each other and a pending one can't be claimed twice.
+        for offering_id in sorted((swap.from_offering_id, swap.to_offering_id)):
+            conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (offering_id,))
 
-    held = conn.execute(
-        "SELECT course_id FROM registrations WHERE student_id = %s AND offering_id = %s",
-        (swap.student_id, swap.from_offering_id),
-    ).fetchone()
-    if held is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Student is not registered in from_offering",
-        )
+        # Check the key before validating. A retry must get the original answer back, even if
+        # the swap has executed since and the student no longer holds from_offering.
+        existing = swap_request_by_key(conn, swap.idempotency_key)
+        if existing is not None:
+            return replay(existing, swap, response)
 
-    target = conn.execute(
-        "SELECT course_id FROM offerings WHERE id = %s", (swap.to_offering_id,)
-    ).fetchone()
-    if target is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="to_offering does not exist",
-        )
-    if target[0] != held[0]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="to_offering is in a different course",
-        )
+        held = conn.execute(
+            "SELECT course_id FROM registrations WHERE student_id = %s AND offering_id = %s",
+            (swap.student_id, swap.from_offering_id),
+        ).fetchone()
+        if held is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Student is not registered in from_offering",
+            )
 
-    try:
-        with conn.transaction():
-            row = conn.execute(
-                """
-                INSERT INTO swap_requests
-                    (student_id, from_offering_id, to_offering_id, idempotency_key)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (idempotency_key) DO NOTHING
-                RETURNING id, status
-                """,
-                (
-                    swap.student_id,
-                    swap.from_offering_id,
-                    swap.to_offering_id,
-                    swap.idempotency_key,
-                ),
-            ).fetchone()
-    except psycopg.errors.UniqueViolation:
-        # uq_swap_one_pending: one pending request per student per offering given up.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Student already has a pending swap request from this offering",
-        ) from None
+        target = conn.execute(
+            "SELECT course_id FROM offerings WHERE id = %s", (swap.to_offering_id,)
+        ).fetchone()
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="to_offering does not exist",
+            )
+        if target[0] != held[0]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="to_offering is in a different course",
+            )
 
-    if row is None:
-        # A request with the same key was saved between our lookup and our insert.
-        return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
+        try:
+            with conn.transaction():
+                row = conn.execute(
+                    """
+                    INSERT INTO swap_requests
+                        (student_id, from_offering_id, to_offering_id, idempotency_key)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        swap.student_id,
+                        swap.from_offering_id,
+                        swap.to_offering_id,
+                        swap.idempotency_key,
+                    ),
+                ).fetchone()
+        except psycopg.errors.UniqueViolation:
+            # uq_swap_one_pending: one pending request per student per offering given up.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Student already has a pending swap request from this offering",
+            ) from None
 
-    return SwapRequest(id=row[0], status=row[1], **swap.model_dump())
+        if row is None:
+            # A request with the same key but other offerings was saved since our lookup.
+            return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
+
+        executed = execute_matching_swap(conn, swap, request_id=row[0])
+
+    return SwapRequest(
+        id=row[0], status="executed" if executed else "pending", **swap.model_dump()
+    )
+
+
+def move_registration(conn: psycopg.Connection, student_id: int, from_id: int, to_id: int):
+    moved = conn.execute(
+        "UPDATE registrations SET offering_id = %s WHERE student_id = %s AND offering_id = %s",
+        (to_id, student_id, from_id),
+    ).rowcount
+    if moved != 1:
+        # Can't happen while the offering locks are held; if it does, roll everything back.
+        raise RuntimeError(f"student {student_id} no longer holds offering {from_id}")
+
+
+def execute_matching_swap(
+    conn: psycopg.Connection, swap: SwapRequestCreate, request_id: int
+) -> bool:
+    """Swap with the oldest pending opposite request, if there is one.
+
+    The caller must hold the locks on both offerings.
+    """
+    candidates = conn.execute(
+        """
+        SELECT id, student_id FROM swap_requests
+        WHERE status = 'pending' AND from_offering_id = %s AND to_offering_id = %s
+        ORDER BY created_at, id
+        """,
+        (swap.to_offering_id, swap.from_offering_id),
+    ).fetchall()
+
+    for partner_request_id, partner_id in candidates:
+        # Check, then act. Safe here because we hold both offering locks: no register, drop
+        # or other swap on these offerings can change anything in between.
+        partner_holds = conn.execute(
+            "SELECT 1 FROM registrations WHERE student_id = %s AND offering_id = %s",
+            (partner_id, swap.to_offering_id),
+        ).fetchone()
+        if partner_holds is None:
+            # The partner left to_offering after asking, so this request can never run.
+            conn.execute(
+                "UPDATE swap_requests SET status = 'expired', updated_at = now() WHERE id = %s",
+                (partner_request_id,),
+            )
+            continue
+
+        # The swap itself. Seat counts don't change: each offering loses one student and
+        # gains one, so no seat is ever free for a third student to take.
+        move_registration(conn, swap.student_id, swap.from_offering_id, swap.to_offering_id)
+        move_registration(conn, partner_id, swap.to_offering_id, swap.from_offering_id)
+
+        marked = conn.execute(
+            """
+            UPDATE swap_requests SET status = 'executed', updated_at = now()
+            WHERE id IN (%s, %s) AND status = 'pending'
+            """,
+            (request_id, partner_request_id),
+        ).rowcount
+        if marked != 2:
+            raise RuntimeError("a swap request changed while its offerings were locked")
+        return True
+
+    return False
 
 
 @app.get(
