@@ -199,23 +199,22 @@ def send_together(requests):
         return list(pool.map(send, requests))
 
 
-def add_two_sections(db, capacity):
-    """One course with two offerings of it, x and y; return (x, y)."""
+def add_sections(db, capacity, count):
+    """One course with `count` offerings of it; return their ids, lowest first."""
     course_id = db.execute(
-        "INSERT INTO courses (code, title) VALUES ('CS101', 'Python') RETURNING id"
+        "INSERT INTO courses (code, title) VALUES ('CS102', 'Data Structures') RETURNING id"
     ).fetchone()[0]
-    x, y = (
+    return [
         db.execute(
             """
             INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-            VALUES (%s, %s, 'A1', %s)
+            VALUES (%s, %s, 'B1', %s)
             RETURNING id
             """,
-            (course_id, faculty, capacity),
+            (course_id, f"Dr. {n}", capacity),
         ).fetchone()[0]
-        for faculty in ("Dr. Rao", "Dr. Iyer")
-    )
-    return x, y
+        for n in range(count)
+    ]
 
 
 def swap_body(student_id, from_id, to_id, key):
@@ -245,7 +244,7 @@ def held_offering(db, student_id):
 def test_outsiders_cannot_take_a_seat_during_a_swap(committed_db):
     """The project's main promise: two full offerings swap while 20 others try to get in."""
     db = committed_db
-    x, y = add_two_sections(db, capacity=1)
+    x, y = add_sections(db, capacity=1, count=2)
     asha, ravi, *outsiders = add_students(db, 2 + 20)
     db.commit()
     register_all([asha], x)
@@ -273,7 +272,7 @@ def test_outsiders_cannot_take_a_seat_during_a_swap(committed_db):
 def test_opposite_requests_never_miss_each_other(committed_db):
     """10 students go x->y and 10 go y->x, all at once: every request must end up executed."""
     db = committed_db
-    x, y = add_two_sections(db, capacity=10)
+    x, y = add_sections(db, capacity=10, count=2)
     students = add_students(db, 20)
     db.commit()
     in_x, in_y = students[:10], students[10:]
@@ -297,7 +296,7 @@ def test_opposite_requests_never_miss_each_other(committed_db):
 def test_simultaneous_retries_apply_the_swap_once(committed_db):
     """The same request sent 20 times at once: one swap, and every copy gets the same answer."""
     db = committed_db
-    x, y = add_two_sections(db, capacity=1)
+    x, y = add_sections(db, capacity=1, count=2)
     asha, ravi = add_students(db, 2)
     db.commit()
     register_all([asha], x)
@@ -314,24 +313,6 @@ def test_simultaneous_retries_apply_the_swap_once(committed_db):
 
 
 # ---------- multi-party swaps ----------
-
-
-def add_sections(db, capacity, count):
-    """One course with `count` offerings of it; return their ids, lowest first."""
-    course_id = db.execute(
-        "INSERT INTO courses (code, title) VALUES ('CS102', 'Data Structures') RETURNING id"
-    ).fetchone()[0]
-    return [
-        db.execute(
-            """
-            INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-            VALUES (%s, %s, 'B1', %s)
-            RETURNING id
-            """,
-            (course_id, f"Dr. {n}", capacity),
-        ).fetchone()[0]
-        for n in range(count)
-    ]
 
 
 def counts_match(db):
@@ -430,9 +411,10 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
         blocker.execute(
             "SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (z,)
         )
-        client = TestClient(app, raise_server_exceptions=False)
         swap = pool.submit(
-            client.post, "/swap-requests", json=swap_body(meera, z, x, "meera")
+            TestClient(app, raise_server_exceptions=False).post,
+            "/swap-requests",
+            json=swap_body(meera, z, x, "meera"),
         )
         wait_until_blocked(db, 1)  # the swap holds x and y, and waits for z
         drop = pool.submit(
