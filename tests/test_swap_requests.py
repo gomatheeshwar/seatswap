@@ -1,6 +1,8 @@
 import psycopg
 import pytest
 
+import main
+
 
 def add_offering(db, course_id, faculty_name, capacity=60):
     return db.execute(
@@ -385,6 +387,34 @@ def test_longest_allowed_cycle(client, db, course_id, size, expected):
     assert responses[-1].json()["status"] == expected
     moved = [held_offering(db, s) != o for s, o in zip(students, offerings)]
     assert moved == [expected == "executed"] * size  # everyone moves, or nobody does
+
+
+def test_failure_mid_swap_rolls_everyone_back(client, db, course_id, monkeypatch):
+    """If the second of three moves fails, the first move is undone too: all move or none do."""
+    (x, y, z), (asha, ravi, meera) = full_ring(client, db, course_id, 3)
+    first = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha")).json()
+    second = client.post("/swap-requests", json=swap_body(ravi, y, z, key="ravi")).json()
+
+    real_move = main.move_registration
+    moves = []
+
+    def fail_on_second_move(conn, student_id, from_id, to_id):
+        moves.append(student_id)
+        if len(moves) == 2:
+            raise RuntimeError("simulated crash in the middle of the swap")
+        real_move(conn, student_id, from_id, to_id)
+
+    monkeypatch.setattr(main, "move_registration", fail_on_second_move)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        client.post("/swap-requests", json=swap_body(meera, z, x, key="meera"))
+
+    assert len(moves) == 2  # one student really moved before the crash
+    assert [held_offering(db, s) for s in (asha, ravi, meera)] == [x, y, z]
+    assert (seats(db, x), seats(db, y), seats(db, z)) == (1, 1, 1)
+    assert status_of(client, first["id"]) == "pending"
+    assert status_of(client, second["id"]) == "pending"
+    assert request_count(db) == 2  # Meera's request was not saved either
 
 
 def test_stale_request_is_expired_and_never_used_in_a_cycle(client, db, course_id):
