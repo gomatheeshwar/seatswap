@@ -511,6 +511,7 @@ that way at all.
 ```text
 POST /swap-requests   {"student_id", "from_offering_id", "to_offering_id", "idempotency_key"}
 GET  /swap-requests/{id}
+POST /swap-requests/{id}/cancel
 ```
 
 A swap request means "I hold `from`, I want `to`". `POST` answers with the request, including its `status`:
@@ -531,8 +532,8 @@ stateDiagram-v2
     [*] --> pending: POST, no match yet
     [*] --> executed: POST, matched at once
     pending --> executed: an opposite request arrives
-    pending --> expired: matched, but the student had left from_offering
-    pending --> cancelled: (not built yet)
+    pending --> expired: matched, but the student had left from_offering (safety net)
+    pending --> cancelled: POST .../cancel, or the student dropped from_offering
 ```
 
 `GET` lets a student whose request was `pending` check later whether it went through.
@@ -632,6 +633,31 @@ was also run with the offering locks **removed**, to see what it really guards:
 Without the locks, the 500s were not corrupted data. `move_registration` found that a partner had already been
 moved, raised an error, and the transaction rolled back. The database stayed correct even with the main
 protection removed: defense in depth again.
+
+### 7.7 Cancelling a request
+
+`POST /swap-requests/{id}/cancel` withdraws a pending request.
+
+| Answer | When |
+|---|---|
+| `200`, status `cancelled` | It was pending, and now it's cancelled. Cancelling again gives the same answer, so a retried cancel is harmless. |
+| `409` | Too late: it was already `executed` (the student has moved) or `expired` |
+| `404` | No such request |
+
+**Why cancel takes the course locks.** Cancel locks every offering of the course (`lock_course`), the same as
+creating a request. Without that, a cancel could change a request while a swap was halfway through using it:
+the swap had already read it as `pending` and put it in a cycle. Two things went wrong when the lock was removed
+on purpose (3 of 5 runs of `test_cancels_racing_the_requests_that_would_match_them` failed):
+* the swap then found it couldn't mark the request `executed` and answered **500**;
+* worse, a student was told **"cancelled" while actually being moved**.
+
+With the lock, cancel and swap take turns. After getting the lock, cancel reads the request again, because a
+swap may have executed it while cancel was waiting.
+
+**A drop cancels too.** When a student drops an offering, their pending requests to give it up are cancelled
+in the same transaction. Those requests could never run anyway. Before this change they sat as `pending` until
+some later swap search marked them `expired`. Now that a drop cleans up after itself, expiry is a safety net
+for registrations removed outside the API. It becomes important again once timetable clashes are checked.
 
 ---
 
@@ -846,8 +872,8 @@ git branch -D break-it
 
 Know these. An interviewer will respect you for naming them yourself.
 
-1. **Concurrency is mostly tested.** Register-vs-register, drop-vs-drop (section 8.3) and swaps (section 7.6)
-   are tested. A register racing a drop is not, and section 8.4 lists the weak spots.
+1. **Concurrency is mostly tested.** Register-vs-register, drop-vs-drop, register-vs-drop (section 8.3), swaps
+   (section 7.6) and cancel-vs-swap (section 7.7) are tested. Section 8.4 lists the weak spots.
 
 2. **Fixed: two simultaneous drops of the same registration returned 500.** Say an offering had
    `seats_taken = 1` and the same registration was dropped twice at once, with the old drop code:
@@ -869,14 +895,13 @@ Know these. An interviewer will respect you for naming them yourself.
 4. **Few GET endpoints.** Only swap requests can be read through the API (`GET /swap-requests/{id}`).
    Everything else is visible only through psql or the tests.
 
-5. **No cancel yet, and drop doesn't touch pending requests.** A student can't withdraw a pending swap request.
-   And if Asha has a pending X→Y request, then drops X and registers for Z in the same course, she can also make
-   a pending Z→Y request. The old X→Y request can't execute (the swap checks she still holds X), so it's marked
-   `expired` when someone tries to match it, but until then it sits there as `pending`. Cancelling pending
-   requests when a student drops would close this gap, and belongs with the cancel feature.
+5. **Fixed: no cancel, and drop left pending requests behind.** A student couldn't withdraw a pending request,
+   and after a drop the old request sat as `pending` until a later swap search marked it `expired`. Both are
+   handled now (section 7.7). Anyone who knows a request's id can cancel it, because the system has no logins
+   by design.
 
-6. **FFCS slot clashes aren't modeled.** Two courses in the same time slot aren't detected. This is deliberately
-   out of scope.
+6. **FFCS slot clashes aren't modeled yet.** Two courses at overlapping times aren't detected, through either a
+   register or a faculty swap into another slot. This is the next piece of work, using the real VIT timetable.
 
 ---
 

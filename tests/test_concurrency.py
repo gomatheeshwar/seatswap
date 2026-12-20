@@ -182,6 +182,45 @@ def test_simultaneous_drops_of_one_registration(committed_db, other_students):
     assert db.execute("SELECT count(*) FROM registrations").fetchone()[0] == other_students
 
 
+def test_registers_racing_a_drop_of_the_last_seat(committed_db):
+    """A full one-seat offering: its student drops while 20 others try to register.
+
+    All 21 requests are released at once. Registers that run before the drop find it full; at
+    most one after it gets the freed seat. Whatever the order, the count must match.
+
+    (Holding the row lock to force the timing, as the drop test does, doesn't work here: a
+    register into a full offering doesn't wait for the lock, its UPDATE just matches no row.)
+    """
+    db = committed_db
+    course_id, offering_id = add_offering(db, capacity=1)
+    holder, *others = add_students(db, 1 + 20)
+    registration = db.execute(
+        """
+        INSERT INTO registrations (student_id, course_id, offering_id)
+        VALUES (%s, %s, %s)
+        RETURNING id
+        """,
+        (holder, course_id, offering_id),
+    ).fetchone()[0]
+    db.execute("UPDATE offerings SET seats_taken = 1 WHERE id = %s", (offering_id,))
+    db.commit()
+
+    drop, *registers = send_together(
+        [("DELETE", f"/registrations/{registration}", None)]
+        + [
+            ("POST", "/registrations", {"student_id": s, "offering_id": offering_id})
+            for s in others
+        ]
+    )
+
+    assert drop.status_code == 204
+    statuses = Counter(r.status_code for r in registers)
+    assert set(statuses) <= {201, 409}
+    assert statuses[201] <= 1
+    assert seats_taken(db, offering_id) == statuses[201]
+    assert db.execute("SELECT count(*) FROM registrations").fetchone()[0] == statuses[201]
+
+
 # ---------- swaps ----------
 
 
@@ -310,6 +349,44 @@ def test_simultaneous_retries_apply_the_swap_once(committed_db):
     assert len({r.json()["id"] for r in responses}) == 1
     assert (held_offering(db, asha), held_offering(db, ravi)) == (y, x)
     assert db.execute("SELECT count(*) FROM swap_requests").fetchone()[0] == 2
+
+
+def test_cancels_racing_the_requests_that_would_match_them(committed_db):
+    """10 students in x have pending x->y requests. All at once, each cancels while someone in
+    y asks y->x. For every request, either the cancel wins (nobody moves) or the swap wins (the
+    cancel gets 409): never a request reported cancelled whose student was moved anyway.
+    """
+    db = committed_db
+    x, y = add_sections(db, capacity=10, count=2)
+    students = add_students(db, 20)
+    db.commit()
+    in_x, in_y = students[:10], students[10:]
+    register_all(in_x, x)
+    register_all(in_y, y)
+    setup = TestClient(app)
+    request_of = {
+        s: setup.post("/swap-requests", json=swap_body(s, x, y, f"x-{s}")).json()["id"]
+        for s in in_x
+    }
+
+    responses = send_together(
+        [("POST", f"/swap-requests/{request_of[s]}/cancel", None) for s in in_x]
+        + [("POST", "/swap-requests", swap_body(s, y, x, f"y-{s}")) for s in in_y]
+    )
+    cancels, swaps = responses[:10], responses[10:]
+
+    assert Counter(r.status_code for r in swaps) == {201: 10}
+    for student, response in zip(in_x, cancels):
+        if response.status_code == 200:  # cancel won: the student stayed
+            assert held_offering(db, student) == x
+        else:  # the swap won: the student moved and the request stays executed
+            assert response.status_code == 409
+            assert held_offering(db, student) == y
+    moved_out_of_x = sum(held_offering(db, s) == y for s in in_x)
+    moved_out_of_y = sum(held_offering(db, s) == x for s in in_y)
+    assert moved_out_of_x == moved_out_of_y
+    assert (seats_taken(db, x), seats_taken(db, y)) == (10, 10)
+    assert counts_match(db)
 
 
 # ---------- multi-party swaps ----------

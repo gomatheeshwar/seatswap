@@ -136,7 +136,7 @@ def test_retry_after_student_left_from_offering_returns_original(
     retry = client.post("/swap-requests", json=swap_body(student_id, x, y))
 
     assert retry.status_code == 200
-    assert retry.json() == first.json()
+    assert retry.json() == {**first.json(), "status": "cancelled"}  # the drop cancelled it
 
 
 def test_same_key_for_different_request_is_rejected(client, db, student_id, course_id, x_and_y):
@@ -247,6 +247,18 @@ def status_of(client, request_id):
     return client.get(f"/swap-requests/{request_id}").json()["status"]
 
 
+def remove_registration_directly(db, student_id):
+    """Take the student out of their offering without the drop endpoint.
+
+    A drop cancels the student's pending requests, so this is the way to leave a request stale:
+    the case the expiry step in swap execution guards against.
+    """
+    offering_id = db.execute(
+        "DELETE FROM registrations WHERE student_id = %s RETURNING offering_id", (student_id,)
+    ).fetchone()[0]
+    db.execute("UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s", (offering_id,))
+
+
 @pytest.fixture
 def full_pair(client, db, course_id):
     """Offerings x and y with one seat each, both full: Asha holds x, Ravi holds y."""
@@ -311,10 +323,7 @@ def test_stale_request_is_expired_and_skipped(client, db, full_pair):
     register(client, meera, x)
     asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
     meera_request = client.post("/swap-requests", json=swap_body(meera, x, y, key="m")).json()
-    asha_registration = db.execute(
-        "SELECT id FROM registrations WHERE student_id = %s", (asha,)
-    ).fetchone()[0]
-    assert client.delete(f"/registrations/{asha_registration}").status_code == 204
+    remove_registration_directly(db, asha)
 
     response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
 
@@ -422,11 +431,8 @@ def test_stale_request_is_expired_and_never_used_in_a_cycle(client, db, course_i
     kiran = add_student(db, "KIRAN")
     client.post("/swap-requests", json=swap_body(asha, x, y, key="asha"))
     ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, z, key="ravi")).json()
-    # Ravi drops y, so his request can never run. Kiran takes the freed seat and asks the same.
-    ravi_registration = db.execute(
-        "SELECT id FROM registrations WHERE student_id = %s", (ravi,)
-    ).fetchone()[0]
-    assert client.delete(f"/registrations/{ravi_registration}").status_code == 204
+    # Ravi leaves y, so his request can never run. Kiran takes the freed seat and asks the same.
+    remove_registration_directly(db, ravi)
     register(client, kiran, y)
     kiran_request = client.post("/swap-requests", json=swap_body(kiran, y, z, key="kiran")).json()
 
@@ -440,3 +446,83 @@ def test_stale_request_is_expired_and_never_used_in_a_cycle(client, db, course_i
     assert held_offering(db, asha) == y
     assert held_offering(db, kiran) == z
     assert held_offering(db, meera) == x
+
+
+# ---------- cancelling ----------
+
+
+def cancel(client, request_id):
+    return client.post(f"/swap-requests/{request_id}/cancel")
+
+
+def test_cancel_pending_request(client, full_pair):
+    x, y, asha, _ = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+
+    response = cancel(client, created["id"])
+
+    assert response.status_code == 200
+    assert response.json() == {**created, "status": "cancelled"}
+    assert status_of(client, created["id"]) == "cancelled"
+
+
+def test_cancelled_request_is_never_matched(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+    cancel(client, created["id"])
+
+    response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="ravi-1"))
+
+    assert response.json()["status"] == "pending"
+    assert held_offering(db, asha) == x
+    assert held_offering(db, ravi) == y
+
+
+def test_cancelling_twice_gives_the_same_answer(client, full_pair):
+    x, y, asha, _ = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+
+    first = cancel(client, created["id"])
+    second = cancel(client, created["id"])
+
+    assert second.status_code == 200
+    assert second.json() == first.json()
+
+
+def test_cannot_cancel_an_executed_request(client, db, full_pair):
+    x, y, asha, ravi = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+    client.post("/swap-requests", json=swap_body(ravi, y, x, key="ravi-1"))
+
+    response = cancel(client, created["id"])
+
+    assert response.status_code == 409
+    assert status_of(client, created["id"]) == "executed"
+    assert held_offering(db, asha) == y
+
+
+def test_cancel_unknown_request(client):
+    assert cancel(client, 999).status_code == 404
+
+
+def test_new_request_allowed_after_cancel(client, full_pair):
+    x, y, asha, _ = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+    cancel(client, created["id"])
+
+    response = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-2"))
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "pending"
+
+
+def test_drop_cancels_pending_requests_from_that_offering(client, db, full_pair):
+    x, y, asha, _ = full_pair
+    created = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha-1")).json()
+    registration_id = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s", (asha,)
+    ).fetchone()[0]
+
+    assert client.delete(f"/registrations/{registration_id}").status_code == 204
+
+    assert status_of(client, created["id"]) == "cancelled"
