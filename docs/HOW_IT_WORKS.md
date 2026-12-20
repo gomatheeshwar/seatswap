@@ -332,9 +332,16 @@ so the failed statement is cleanly undone (section 6.2 explains why).
 `raise HTTPException(...) from None`: `from None` hides the original database error from the error printout.
 It's tidiness only.
 
-### 5.4 `POST /registrations`: register (`main.py:212`)
+### 5.4 `POST /registrations`: register (`main.py:235`, `ledger.py:68`)
 
-Step by step:
+The route itself is two lines: it calls `ledger.place` and turns the result into a `Registration`. All the work
+is in **the registration ledger** (`ledger.py`), the only code that creates, moves or deletes registrations or
+changes `seats_taken`. The ledger knows nothing about HTTP: when it refuses (offering full, student unknown...)
+it raises its own error, such as `ledger.OfferingFull("Offering is full")`, and one exception handler in
+`main.py` (`main.py:25`) turns each kind into its status code with the message as `detail`. By the time that
+handler runs, FastAPI has already passed the error through `get_db`, so the request's transaction is rolled back.
+
+Step by step, inside `place`:
 
 1. **Take a seat, but only if one is free**, in a single statement:
    ```sql
@@ -344,12 +351,13 @@ Step by step:
    ```
    If the offering is full (or doesn't exist), no row matches and nothing changes. `RETURNING course_id`
    also gives us the offering's course, so the client never has to send it.
-2. **No row came back?** Check whether the offering exists at all. If not: `400 Offering does not exist`.
-   If it does: `409 Offering is full`.
+2. **No row came back?** Check whether the offering exists at all. If not: `UnknownOffering` → `400 Offering
+   does not exist`. If it does: `OfferingFull` → `409 Offering is full`.
 3. **Insert the registration** with the course from step 1.
 4. **The insert fails?**
-   * `UniqueViolation`: the student already holds an offering in this course → `409`.
-   * `ForeignKeyViolation`: the offering exists (step 1 proved it), so the student must not → `400`.
+   * `UniqueViolation`: the student already holds an offering in this course → `AlreadyInCourse` → `409`.
+   * `ForeignKeyViolation`: the offering exists (step 1 proved it), so the student must not → `UnknownStudent`
+     → `400`.
 
    Either way the seat taken in step 1 must be given back. That's the job of `with conn.transaction():`,
    which wraps steps 1–3. An error inside the block undoes **both** the seat change and the insert. They succeed
@@ -360,34 +368,54 @@ sequenceDiagram
     participant C as Client
     participant F as FastAPI
     participant E as create_registration
+    participant L as ledger.place
     participant P as PostgreSQL
     C->>F: POST /registrations {"student_id": 1, "offering_id": 7}
     F->>F: Validate JSON with RegistrationCreate (else 422)
     F->>E: call with conn (from get_db)
-    E->>P: BEGIN (transaction block starts)
-    E->>P: UPDATE offerings ... WHERE id=7 AND seats_taken < capacity
-    P-->>E: course_id (and row 7 is now LOCKED)
-    E->>P: INSERT INTO registrations ...
-    P-->>E: new id
-    E->>P: COMMIT (block ends, lock released)
+    E->>L: place(conn, 1, 7)
+    L->>P: SAVEPOINT (with conn.transaction())
+    L->>P: UPDATE offerings ... WHERE id=7 AND seats_taken < capacity
+    P-->>L: course_id (and row 7 is now LOCKED)
+    L->>P: INSERT INTO registrations ...
+    P-->>L: new id
+    L->>P: RELEASE SAVEPOINT
+    L-->>E: Placement(registration_id, course_id)
     E-->>F: Registration(...)
-    F->>F: get_db cleanup (with-block exit)
+    F->>P: COMMIT (get_db cleanup, lock released)
     F-->>C: 201 Created + JSON
 ```
 
-### 5.5 `DELETE /registrations/{id}`: drop (`main.py:277`)
+### 5.5 `DELETE /registrations/{id}`: drop (`main.py:252`, `ledger.py:112`)
 
-1. Look up the registration's `offering_id`. If it's missing: `404`.
-2. Inside a transaction block:
-   * **Lock the offering first**: `SELECT 1 FROM offerings WHERE id = %s FOR UPDATE`. `FOR UPDATE` takes the
-     same row lock an UPDATE would, without changing anything. The result is never used: the lock is the point.
-   * Delete the registration.
-   * If the delete finds nothing, another request dropped it while we waited for the lock: `404`.
-   * Only now, knowing this request really removed the registration, give the seat back:
-     `UPDATE offerings SET seats_taken = seats_taken - 1`.
+The route calls `ledger.remove`, then cancels the student's pending swap requests from the offering they left,
+in the same transaction. The cancelling stays in the route on purpose: the ledger knows nothing about swap
+requests, so any booking system could use it.
 
-Why the offering first? Register also touches the offering first, then the registration. Keeping the same
-order everywhere prevents deadlocks (section 6.4).
+Inside `remove`:
+
+1. Look up the registration's `offering_id`. If it's missing: `RegistrationNotFound` → `404`.
+2. **Lock the whole course first**: `lock_course` takes `SELECT ... FOR UPDATE` on every offering of the
+   course, lowest id first, the same locks swap requests and cancels take. `FOR UPDATE` takes the same row lock
+   an UPDATE would, without changing anything. The result is never used: the lock is the point.
+3. `DELETE ... RETURNING student_id, offering_id`. If the delete finds nothing, another request dropped it while
+   we waited for the locks: `404`.
+4. Give the seat back to the offering the delete returned: `UPDATE offerings SET seats_taken = seats_taken - 1`.
+   Steps 3 and 4 run in a savepoint, so they succeed or fail together.
+
+Why lock the **course**, when the registration is in one offering? Because the read in step 1 took no lock: a
+swap may move the registration to another offering before we get the locks. But a swap never leaves the course
+(the course of a registration never changes), so locking every offering of the course covers wherever the
+registration is now, and once we hold the locks no swap can move it. The delete then returns the offering it
+was *really* in, and the seat goes back there. An earlier version locked only the offering it read in step 1, and
+needed a retry loop for the case where a swap had moved the registration meanwhile. The course lock removed the
+loop. Its cost: while a drop runs, registrations into other offerings of the same course wait a moment.
+
+The locks last until the transaction ends, so the route's request cancelling, which runs after `remove`, is
+covered too: no swap can be using those requests while they are cancelled.
+
+Why lock before touching the registration? Register also touches the offering first, then the registration.
+Keeping the same order everywhere prevents deadlocks (section 6.4).
 
 Why give the seat back last? An earlier version gave it back *before* the delete, and undid that if the delete
 found nothing. When two drops of the same registration raced for the offering's last seat, the second one
@@ -461,8 +489,15 @@ A **deadlock** happens when two transactions wait for each other forever:
 * T2 locks row B, then wants row A.
 * Neither can move. (PostgreSQL detects this after about a second and kills one of them with an error.)
 
-The standard cure is to **always lock rows in the same order**. Register and drop both lock the **offering** row
-first, then touch the **registration** row. Two requests can wait on each other, but never in a circle.
+The standard cure is to **always lock rows in the same order**. Offerings are always locked before
+registrations, and several offerings always in ascending `id` order:
+
+* Register locks the one **offering** it takes a seat in, then inserts the **registration**. It never waits for a
+  second lock while holding one, so it can't be part of a circle.
+* Drop, swap requests and cancels lock **every offering of the course**, lowest `id` first (`lock_course`), then
+  touch registrations or swap requests.
+
+Two requests can wait on each other, but never in a circle.
 
 A concrete case: suppose drop deleted the registration *before* locking the offering. A student dropping and
 re-registering for the same offering at the same moment could then deadlock:
@@ -474,11 +509,12 @@ re-registering for the same offering at the same moment could then deadlock:
 | 3 | | `INSERT` registration → same student and course, so the UNIQUE check waits for the drop |
 | 4 | `UPDATE offerings` → waits for the register | |
 
-That's why drop starts with `SELECT ... FOR UPDATE` on the offering, even though it never uses the result.
+That's why drop starts with `SELECT ... FOR UPDATE` on the course's offerings, even though it never uses the
+result.
 
-This matters even more for swaps (section 7). A swap touches **two** offerings, and two swaps between the same
+This matters even more for swaps (section 7). A swap touches several offerings, and two swaps between the same
 pair (X→Y and Y→X) would lock them in opposite orders if each locked its own `from` first. So every swap locks
-both offerings in ascending `id` order, whichever direction it goes.
+all the course's offerings in ascending `id` order, whichever direction it goes.
 
 ---
 

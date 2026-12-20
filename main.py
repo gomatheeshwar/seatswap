@@ -1,14 +1,32 @@
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import ledger
 from cycles import SwapEdge, find_cycle
 from db import get_connection
 
 app = FastAPI(title="SeatSwap")
+
+# The HTTP status for each refusal the ledger can raise. The ledger's message becomes the response detail.
+LEDGER_ERROR_STATUS = {
+    ledger.OfferingFull: status.HTTP_409_CONFLICT,
+    ledger.AlreadyInCourse: status.HTTP_409_CONFLICT,
+    ledger.UnknownStudent: status.HTTP_400_BAD_REQUEST,
+    ledger.UnknownOffering: status.HTTP_400_BAD_REQUEST,
+    ledger.RegistrationNotFound: status.HTTP_404_NOT_FOUND,
+}
+
+
+@app.exception_handler(ledger.LedgerError)
+async def ledger_error(request: Request, error: ledger.LedgerError) -> JSONResponse:
+    # The request's transaction has already rolled back: FastAPI passes the error through
+    # get_db before it reaches this handler.
+    return JSONResponse(status_code=LEDGER_ERROR_STATUS[type(error)], content={"detail": str(error)})
 
 # The most students one swap may involve. It bounds how far the cycle search looks, so each
 # request stays fast however many are pending; a longer cycle is simply left pending.
@@ -215,58 +233,10 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
     },
 )
 def create_registration(registration: RegistrationCreate, conn: DbConn) -> Registration:
-    try:
-        # Taking the seat and inserting the registration succeed or fail together.
-        with conn.transaction():
-            # Take a seat only if one is free. The UPDATE also locks this offering row,
-            # so two requests for the last seat run one after the other, never both.
-            seat = conn.execute(
-                """
-                UPDATE offerings
-                SET seats_taken = seats_taken + 1
-                WHERE id = %s AND seats_taken < capacity
-                RETURNING course_id
-                """,
-                (registration.offering_id,),
-            ).fetchone()
-
-            if seat is None:
-                exists = conn.execute(
-                    "SELECT 1 FROM offerings WHERE id = %s", (registration.offering_id,)
-                ).fetchone()
-                if exists is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail="Offering does not exist",
-                    )
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Offering is full",
-                )
-
-            course_id = seat[0]
-            row = conn.execute(
-                """
-                INSERT INTO registrations (student_id, course_id, offering_id)
-                VALUES (%s, %s, %s)
-                RETURNING id
-                """,
-                (registration.student_id, course_id, registration.offering_id),
-            ).fetchone()
-    except psycopg.errors.UniqueViolation:
-        # UNIQUE (student_id, course_id): one offering per course per student.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Student is already registered for this course",
-        ) from None
-    except psycopg.errors.ForeignKeyViolation:
-        # The offering was found above, so the missing row must be the student.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Student does not exist",
-        ) from None
-
-    return Registration(id=row[0], course_id=course_id, **registration.model_dump())
+    placed = ledger.place(conn, registration.student_id, registration.offering_id)
+    return Registration(
+        id=placed.registration_id, course_id=placed.course_id, **registration.model_dump()
+    )
 
 
 @app.delete(
@@ -280,52 +250,16 @@ def create_registration(registration: RegistrationCreate, conn: DbConn) -> Regis
     },
 )
 def drop_registration(registration_id: int, conn: DbConn) -> None:
-    not_found = HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Registration does not exist",
+    removed = ledger.remove(conn, registration_id)
+    # The student's requests to give up this offering can never run now. remove() holds the
+    # course locks until this transaction commits, so no swap can be using them meanwhile.
+    conn.execute(
+        """
+        UPDATE swap_requests SET status = 'cancelled', updated_at = now()
+        WHERE student_id = %s AND from_offering_id = %s AND status = 'pending'
+        """,
+        (removed.student_id, removed.offering_id),
     )
-
-    while True:
-        found = conn.execute(
-            "SELECT offering_id, student_id FROM registrations WHERE id = %s",
-            (registration_id,),
-        ).fetchone()
-        if found is None:
-            raise not_found  # never existed, or another request dropped it first
-        offering_id, student_id = found
-
-        # Giving the seat back and deleting the registration succeed or fail together.
-        with conn.transaction():
-            # Lock the offering row first, the same order create_registration uses,
-            # so a register and a drop can never wait on each other in a circle (deadlock).
-            conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (offering_id,))
-            # Delete only if the registration is still in the offering we locked. The read
-            # above took no lock, so while we waited, a swap may have moved it elsewhere.
-            deleted = conn.execute(
-                "DELETE FROM registrations WHERE id = %s AND offering_id = %s RETURNING id",
-                (registration_id, offering_id),
-            ).fetchone()
-            if deleted is not None:
-                # Give the seat back only now that we know this request removed the
-                # registration, and to the offering it was really in.
-                conn.execute(
-                    "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
-                    (offering_id,),
-                )
-                # The student's requests to give up this offering can never run now. Swaps in
-                # this course also lock this offering, so none can be using them meanwhile.
-                conn.execute(
-                    """
-                    UPDATE swap_requests SET status = 'cancelled', updated_at = now()
-                    WHERE student_id = %s AND from_offering_id = %s AND status = 'pending'
-                    """,
-                    (student_id, offering_id),
-                )
-                return
-
-        # Nothing was deleted: it was dropped by someone else, or moved by a swap. Nothing
-        # has changed, so roll back to release the lock, then look it up again.
-        conn.rollback()
 
 
 SELECT_SWAP_REQUEST = """
@@ -350,26 +284,6 @@ def swap_request_by_key(conn: psycopg.Connection, key: str) -> SwapRequest | Non
         .fetchone()
     )
     return SwapRequest(**row) if row else None
-
-
-def lock_course(conn: psycopg.Connection, offering_id: int) -> None:
-    """Lock every offering of this offering's course, lowest id first.
-
-    A cycle can pass through any offering of the course, so every swap request and every cancel
-    in the course takes these locks first and they run one at a time: two requests that close
-    the same cycle can't miss each other, a pending request can't be used by two cycles, and a
-    request can't be cancelled while a cycle is using it. Locking in the same order everywhere
-    means no deadlocks. (An offering's course never changes, so reading it before locking is safe.)
-    """
-    conn.execute(
-        """
-        SELECT 1 FROM offerings
-        WHERE course_id = (SELECT course_id FROM offerings WHERE id = %s)
-        ORDER BY id
-        FOR UPDATE
-        """,
-        (offering_id,),
-    )
 
 
 def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response) -> SwapRequest:
@@ -407,7 +321,7 @@ def create_swap_request(
 ) -> SwapRequest:
     # One transaction: if anything below fails, no request is saved and no registration moves.
     with conn.transaction():
-        lock_course(conn, swap.from_offering_id)
+        ledger.lock_course(conn, swap.from_offering_id)
 
         # Check the key before validating. A retry must get the original answer back, even if
         # the swap has executed since and the student no longer holds from_offering.
@@ -475,16 +389,6 @@ def create_swap_request(
     )
 
 
-def move_registration(conn: psycopg.Connection, student_id: int, from_id: int, to_id: int):
-    moved = conn.execute(
-        "UPDATE registrations SET offering_id = %s WHERE student_id = %s AND offering_id = %s",
-        (to_id, student_id, from_id),
-    ).rowcount
-    if moved != 1:
-        # Can't happen while the offering locks are held; if it does, roll everything back.
-        raise RuntimeError(f"student {student_id} no longer holds offering {from_id}")
-
-
 def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bool:
     """Run the shortest swap cycle that includes the new request, if there is one.
 
@@ -527,12 +431,12 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bo
     if cycle is None:
         return False
 
-    # The swap itself. Every offering in the cycle loses one student and gains one, so seat
-    # counts never change and no seat is ever free for a student outside the cycle to take.
-    for edge in cycle:
-        move_registration(
-            conn, student_of[edge.request_id], edge.from_offering, edge.to_offering
-        )
+    # The swap itself. A cycle is balanced (every offering in it loses one student and gains one),
+    # so the ledger accepts it and no seat is ever free for a student outside the cycle to take.
+    ledger.rotate(
+        conn,
+        [(student_of[edge.request_id], edge.from_offering, edge.to_offering) for edge in cycle],
+    )
 
     request_ids = [edge.request_id for edge in cycle]
     marked = conn.execute(
@@ -588,7 +492,7 @@ def cancel_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
             detail="Swap request does not exist",
         )
 
-    lock_course(conn, found.from_offering_id)
+    ledger.lock_course(conn, found.from_offering_id)
     # Read it again now that we hold the locks: a cycle may have executed it while we waited.
     found = swap_request_by_id(conn, swap_request_id)
     if found.status == "cancelled":
