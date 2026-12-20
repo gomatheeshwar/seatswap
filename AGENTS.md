@@ -39,7 +39,7 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-As of 2026-12-20 (Weeks 1, 2 and 3 done, including the Week 3 loose ends):
+As of 2026-12-21 (Weeks 1, 2 and 3 done, including the Week 3 loose ends, plus the registration ledger refactor):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -48,11 +48,11 @@ As of 2026-12-20 (Weeks 1, 2 and 3 done, including the Week 3 loose ends):
 (trim strings, reject empty strings and unknown fields); endpoints get a connection through the `DbConn` dependency.
 * Done: `POST /registrations` (register) and `DELETE /registrations/{id}` (drop). Register takes a seat with
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
-savepoint, so a failed insert gives the seat back. Drop locks the offering (`SELECT ... FOR UPDATE`), deletes the
-registration only if it is still in that offering, and gives the seat back only if the delete removed a row; if a
-swap moved the registration meanwhile, it rolls back and retries with the new offering. Both lock the offering row first (consistent
-lock order).
-* Done: 94 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+savepoint, so a failed insert gives the seat back. Drop locks every offering of the registration's course
+(`lock_course`, the same locks swaps take), deletes the registration and gives the seat back to the offering it was
+really in; a swap can't move it while the course is locked, so there is no retry loop. Offerings are always locked
+before registrations (consistent lock order).
+* Done: 109 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
@@ -81,6 +81,12 @@ Without the lock, the cancel-vs-swap race test failed 3 of 5 runs (500s, and a s
 moved). A drop cancels the student's pending requests from that offering in the same transaction, so expiry is now a
 safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
 removed). Register racing a drop of the last seat is tested.
+* Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations or
+`seats_taken`. `place` (register), `remove` (drop, under the course lock) and `rotate` (a swap; refuses unbalanced
+moves or a student listed twice). It knows nothing about HTTP or swap requests: it raises `LedgerError` subclasses,
+which one exception handler in `main.py` maps to 400/404/409, and the drop route cancels swap requests itself.
+Tested directly in `tests/test_ledger.py`. The `verify-seatswap` skill (`.claude/skills/`) drives a real server on a
+throwaway schema to prove features end to end.
 * Docs gap: `docs/HOW_IT_WORKS.md` section 7 still describes the Week 2 two-offering design; multi-party swaps and
 `lock_course` need a write-up (do it with the Week 4 README).
 * Next: timetable clash checking (approved design: `slot_meetings` seeded from the VIT timetable, a btree_gist

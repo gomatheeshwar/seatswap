@@ -1,7 +1,7 @@
 import psycopg
 import pytest
 
-import main
+import ledger
 
 
 def add_offering(db, course_id, faculty_name, capacity=60):
@@ -250,13 +250,14 @@ def status_of(client, request_id):
 def remove_registration_directly(db, student_id):
     """Take the student out of their offering without the drop endpoint.
 
-    A drop cancels the student's pending requests, so this is the way to leave a request stale:
-    the case the expiry step in swap execution guards against.
+    ledger.remove gives the seat back but, unlike a drop, leaves the student's pending requests
+    alone. That is the way to leave a request stale: the case the expiry step in swap execution
+    guards against.
     """
-    offering_id = db.execute(
-        "DELETE FROM registrations WHERE student_id = %s RETURNING offering_id", (student_id,)
+    registration_id = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s", (student_id,)
     ).fetchone()[0]
-    db.execute("UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s", (offering_id,))
+    ledger.remove(db, registration_id)
 
 
 @pytest.fixture
@@ -404,7 +405,7 @@ def test_failure_mid_swap_rolls_everyone_back(client, db, course_id, monkeypatch
     first = client.post("/swap-requests", json=swap_body(asha, x, y, key="asha")).json()
     second = client.post("/swap-requests", json=swap_body(ravi, y, z, key="ravi")).json()
 
-    real_move = main.move_registration
+    real_move = ledger._move
     moves = []
 
     def fail_on_second_move(conn, student_id, from_id, to_id):
@@ -413,7 +414,7 @@ def test_failure_mid_swap_rolls_everyone_back(client, db, course_id, monkeypatch
             raise RuntimeError("simulated crash in the middle of the swap")
         real_move(conn, student_id, from_id, to_id)
 
-    monkeypatch.setattr(main, "move_registration", fail_on_second_move)
+    monkeypatch.setattr(ledger, "_move", fail_on_second_move)
 
     with pytest.raises(RuntimeError, match="simulated crash"):
         client.post("/swap-requests", json=swap_body(meera, z, x, key="meera"))

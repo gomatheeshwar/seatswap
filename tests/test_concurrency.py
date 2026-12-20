@@ -467,9 +467,9 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
     """Ravi drops his seat in y while a swap is moving him from y to z.
 
     The timing is forced: a blocker holds z, so the swap takes x and y and then waits for z.
-    Ravi's drop arrives and waits for y. Then the blocker lets go: the swap moves Ravi to z
-    and commits, and only then does the drop run. The seat must come back to z, where Ravi
-    actually was, not to y.
+    Ravi's drop arrives and waits for x, the first lock of the course. Then the blocker lets go:
+    the swap moves Ravi to z and commits, and only then does the drop run. The seat must come
+    back to z, where Ravi actually was, not to y.
     """
     db = committed_db
     x, y, z = add_sections(db, capacity=1, count=3)
@@ -498,7 +498,7 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
             TestClient(app, raise_server_exceptions=False).delete,
             f"/registrations/{ravi_registration}",
         )
-        wait_until_blocked(db, 2)  # the drop waits for y
+        wait_until_blocked(db, 2)  # the drop waits for x
         blocker.commit()  # let the swap finish; the drop runs after it
 
         assert swap.result().json()["status"] == "executed"
