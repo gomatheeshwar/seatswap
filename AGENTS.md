@@ -39,7 +39,7 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 
 ## Status
 
-As of 2026-12-20 (Weeks 1, 2 and 3 done):
+As of 2026-12-20 (Weeks 1, 2 and 3 done, including the Week 3 loose ends):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -52,7 +52,7 @@ savepoint, so a failed insert gives the seat back. Drop locks the offering (`SEL
 registration only if it is still in that offering, and gives the seat back only if the delete removed a row; if a
 swap moved the registration meanwhile, it rolls back and retries with the new offering. Both lock the offering row first (consistent
 lock order).
-* Done: 84 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 94 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
@@ -75,9 +75,17 @@ opposite requests all executed; one request sent 20 times at once applies once. 
 the two-offering locks of Week 2 it failed 3 of 3 runs, 2 to 7 requests getting 500s); 30 outsiders can't get a seat
 during a three-way swap. A forced-timing test reproduced a drop that waited while a swap moved the registration and
 gave the seat back to the wrong offering (wrong counts, so overbooking became possible); now fixed.
-* Not yet: cancelling a pending request (a drop should also cancel the student's pending requests from that
-offering); a test of a register racing a drop.
-* Next (Week 4): Locust load tests with recorded numbers, README with architecture diagram.
+* Done: `POST /swap-requests/{id}/cancel` (pending -> cancelled; a repeat cancel returns the same answer; executed or
+expired -> 409). It takes the same course locks as creating a request (`lock_course`), then re-reads the request.
+Without the lock, the cancel-vs-swap race test failed 3 of 5 runs (500s, and a student told "cancelled" who had been
+moved). A drop cancels the student's pending requests from that offering in the same transaction, so expiry is now a
+safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
+removed). Register racing a drop of the last seat is tested.
+* Docs gap: `docs/HOW_IT_WORKS.md` section 7 still describes the Week 2 two-offering design; multi-party swaps and
+`lock_course` need a write-up (do it with the Week 4 README).
+* Next: timetable clash checking (approved design: `slot_meetings` seeded from the VIT timetable, a btree_gist
+exclusion constraint on each student's class times), then same-slot course trades (to be designed), then Week 4
+(Locust load tests with recorded numbers, README with architecture diagram).
 
 ## Working with the author
 
@@ -94,6 +102,7 @@ locking, cycle detection), still explain the design well enough that the author 
 - Never weaken, skip, or delete a test to make it pass.
 - Keep changes small and touch only the files the task needs. Ask before adding dependencies.
 - Never read or print .env or passwords.
-- After each task, explain what you did in beginner terms and ask me one question to check I understood.
+- After each task, explain what you did in beginner terms, then give the key idea a check question would test,
+  with its answer (don't quiz me).
 - Update the Status section when a milestone is finished.
 

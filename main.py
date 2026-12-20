@@ -287,28 +287,39 @@ def drop_registration(registration_id: int, conn: DbConn) -> None:
 
     while True:
         found = conn.execute(
-            "SELECT offering_id FROM registrations WHERE id = %s", (registration_id,)
+            "SELECT offering_id, student_id FROM registrations WHERE id = %s",
+            (registration_id,),
         ).fetchone()
         if found is None:
             raise not_found  # never existed, or another request dropped it first
+        offering_id, student_id = found
 
         # Giving the seat back and deleting the registration succeed or fail together.
         with conn.transaction():
             # Lock the offering row first, the same order create_registration uses,
             # so a register and a drop can never wait on each other in a circle (deadlock).
-            conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (found[0],))
+            conn.execute("SELECT 1 FROM offerings WHERE id = %s FOR UPDATE", (offering_id,))
             # Delete only if the registration is still in the offering we locked. The read
             # above took no lock, so while we waited, a swap may have moved it elsewhere.
             deleted = conn.execute(
                 "DELETE FROM registrations WHERE id = %s AND offering_id = %s RETURNING id",
-                (registration_id, found[0]),
+                (registration_id, offering_id),
             ).fetchone()
             if deleted is not None:
                 # Give the seat back only now that we know this request removed the
                 # registration, and to the offering it was really in.
                 conn.execute(
                     "UPDATE offerings SET seats_taken = seats_taken - 1 WHERE id = %s",
-                    (found[0],),
+                    (offering_id,),
+                )
+                # The student's requests to give up this offering can never run now. Swaps in
+                # this course also lock this offering, so none can be using them meanwhile.
+                conn.execute(
+                    """
+                    UPDATE swap_requests SET status = 'cancelled', updated_at = now()
+                    WHERE student_id = %s AND from_offering_id = %s AND status = 'pending'
+                    """,
+                    (student_id, offering_id),
                 )
                 return
 
@@ -339,6 +350,26 @@ def swap_request_by_key(conn: psycopg.Connection, key: str) -> SwapRequest | Non
         .fetchone()
     )
     return SwapRequest(**row) if row else None
+
+
+def lock_course(conn: psycopg.Connection, offering_id: int) -> None:
+    """Lock every offering of this offering's course, lowest id first.
+
+    A cycle can pass through any offering of the course, so every swap request and every cancel
+    in the course takes these locks first and they run one at a time: two requests that close
+    the same cycle can't miss each other, a pending request can't be used by two cycles, and a
+    request can't be cancelled while a cycle is using it. Locking in the same order everywhere
+    means no deadlocks. (An offering's course never changes, so reading it before locking is safe.)
+    """
+    conn.execute(
+        """
+        SELECT 1 FROM offerings
+        WHERE course_id = (SELECT course_id FROM offerings WHERE id = %s)
+        ORDER BY id
+        FOR UPDATE
+        """,
+        (offering_id,),
+    )
 
 
 def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response) -> SwapRequest:
@@ -376,20 +407,7 @@ def create_swap_request(
 ) -> SwapRequest:
     # One transaction: if anything below fails, no request is saved and no registration moves.
     with conn.transaction():
-        # Lock every offering of the course, lowest id first: the same order everywhere, so no
-        # deadlocks. A cycle can pass through any offering of the course, so from here on every
-        # swap request in this course runs one at a time: two requests that close the same
-        # cycle can't miss each other, and a pending request can't be used by two cycles.
-        # (An offering's course never changes, so reading it before locking is safe.)
-        conn.execute(
-            """
-            SELECT 1 FROM offerings
-            WHERE course_id = (SELECT course_id FROM offerings WHERE id = %s)
-            ORDER BY id
-            FOR UPDATE
-            """,
-            (swap.from_offering_id,),
-        )
+        lock_course(conn, swap.from_offering_id)
 
         # Check the key before validating. A retry must get the original answer back, even if
         # the swap has executed since and the student no longer holds from_offering.
@@ -474,9 +492,10 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bo
     either everyone moves or, if anything fails, nobody does. The caller must hold the locks
     on every offering of the course.
     """
-    # Expire requests whose student no longer holds the offering they offered (they dropped
-    # it, or swapped out of it another way). Such a request could never run, and leaving it
-    # in the graph would let the search build a cycle that can't be carried out.
+    # Expire requests whose student no longer holds the offering they offered. A drop cancels
+    # them already, so this is a safety net (say, a registration removed outside the API): such
+    # a request could never run, and leaving it in the graph would let the search build a cycle
+    # that can't be carried out.
     conn.execute(
         """
         UPDATE swap_requests AS s SET status = 'expired', updated_at = now()
@@ -546,3 +565,42 @@ def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
         )
     return found
 
+
+
+@app.post(
+    "/swap-requests/{swap_request_id}/cancel",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "model": ErrorResponse,
+            "description": "Swap request does not exist",
+        },
+        status.HTTP_409_CONFLICT: {
+            "model": ErrorResponse,
+            "description": "Swap request was already executed or expired",
+        },
+    },
+)
+def cancel_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
+    found = swap_request_by_id(conn, swap_request_id)
+    if found is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Swap request does not exist",
+        )
+
+    lock_course(conn, found.from_offering_id)
+    # Read it again now that we hold the locks: a cycle may have executed it while we waited.
+    found = swap_request_by_id(conn, swap_request_id)
+    if found.status == "cancelled":
+        return found  # a retried cancel gets the same answer
+    if found.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Swap request was already {found.status}",
+        )
+
+    conn.execute(
+        "UPDATE swap_requests SET status = 'cancelled', updated_at = now() WHERE id = %s",
+        (swap_request_id,),
+    )
+    return found.model_copy(update={"status": "cancelled"})
