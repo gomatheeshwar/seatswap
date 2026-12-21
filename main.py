@@ -1,10 +1,11 @@
+import re
 from typing import Annotated, Literal
 
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import ledger
 from cycles import SwapEdge, find_cycle
@@ -57,11 +58,28 @@ class Course(CourseCreate):
     id: int
 
 
+def natural_order(slot: str) -> list[str | int]:
+    """Sort key that compares the numbers in a slot name as numbers: L9 before L10."""
+    # re.split with a group alternates text and digits ('L10' -> ['L', '10', '']), so the keys line up.
+    return [int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", slot))]
+
+
 class OfferingCreate(InputModel):
     course_id: int = Field(gt=0)
     faculty_name: str
     slot_code: str
     capacity: int = Field(ge=0)
+
+    @field_validator("slot_code")
+    @classmethod
+    def join_slot_pieces(cls, slot_code: str) -> str:
+        """' TA1 + A1 ' -> 'A1+TA1': one spelling per set of slots, so duplicates are caught."""
+        pieces = [piece.strip() for piece in slot_code.split("+")]
+        if "" in pieces:
+            raise ValueError("slot_code has an empty piece")
+        if len(set(pieces)) < len(pieces):
+            raise ValueError("slot_code repeats a slot")
+        return "+".join(sorted(pieces, key=natural_order))
 
 
 class Offering(OfferingCreate):
@@ -170,13 +188,45 @@ def create_course(course: CourseCreate, conn: DbConn) -> Course:
     return Course(id=row[0], **course.model_dump())
 
 
+def check_slots(conn: psycopg.Connection, slots: list[str]) -> None:
+    """400 for slots missing from the timetable, or overlapping each other: no one could register for those."""
+    unknown = conn.execute(
+        """
+        SELECT slot FROM unnest(%s::text[]) WITH ORDINALITY AS given (slot, position)
+        WHERE NOT EXISTS (SELECT FROM slot_meetings m WHERE m.slot = given.slot)
+        ORDER BY position LIMIT 1
+        """,
+        (slots,),
+    ).fetchone()
+    if unknown:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown slot: {unknown[0]}")
+
+    overlap = conn.execute(
+        """
+        SELECT a.slot, b.slot
+        FROM unnest(%(slots)s::text[]) WITH ORDINALITY AS a (slot, position)
+        JOIN unnest(%(slots)s::text[]) WITH ORDINALITY AS b (slot, position) ON a.position < b.position
+        WHERE EXISTS (
+            SELECT FROM slot_meetings ma JOIN slot_meetings mb ON ma.minutes && mb.minutes
+            WHERE ma.slot = a.slot AND mb.slot = b.slot
+        )
+        ORDER BY a.position, b.position LIMIT 1
+        """,
+        {"slots": slots},
+    ).fetchone()
+    if overlap:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"Slots {overlap[0]} and {overlap[1]} overlap"
+        )
+
+
 @app.post(
     "/offerings",
     status_code=status.HTTP_201_CREATED,
     responses={
         status.HTTP_400_BAD_REQUEST: {
             "model": ErrorResponse,
-            "description": "Course ID does not exist",
+            "description": "Course ID does not exist, or a slot is unknown or overlaps another slot",
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
@@ -185,6 +235,7 @@ def create_course(course: CourseCreate, conn: DbConn) -> Course:
     },
 )
 def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
+    check_slots(conn, offering.slot_code.split("+"))
     try:
         # Savepoint: if the INSERT fails, undo only this block and keep the connection usable.
         with conn.transaction():
