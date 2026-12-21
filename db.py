@@ -3,12 +3,22 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
+REPO = Path(__file__).resolve().parent
+# The generic engine first, then the data for one registration system (VIT's timetable).
+SCHEMA_FILES = (REPO / "schema.sql", REPO / "seeds" / "vit_timetable.sql")
+
+load_dotenv(REPO / ".env", interpolate=False)
 
 
 def get_connection() -> psycopg.Connection:
     """Open a connection using PostgreSQL's PG* environment variables."""
     return psycopg.connect(connect_timeout=5)
+
+
+def load_schema(conn: psycopg.Connection) -> None:
+    """Create every table and load the seed data into the connection's current search_path."""
+    for path in SCHEMA_FILES:
+        conn.execute(path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

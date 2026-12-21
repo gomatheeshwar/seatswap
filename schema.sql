@@ -61,3 +61,32 @@ CREATE INDEX idx_swap_pending ON swap_requests (status, from_offering_id, to_off
 CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offering_id)
     WHERE status = 'pending';
 CREATE INDEX idx_registrations_offering ON registrations (offering_id);
+
+-- Timetable: no student may hold two classes at the same time.
+-- Times are minutes since Monday 00:00 as half-open ranges: Mon 08:00-08:50 is [480, 530).
+-- btree_gist lets one exclusion constraint compare a plain column (student_id, with =) and a range (with &&).
+-- It lives in public so dropping a test schema never drops it.
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
+
+-- One row per weekly meeting of a timetable slot (A1, TA1, L31, ...). A slot means the same time for everyone.
+-- The rows are data for one registration system: VIT's are in seeds/vit_timetable.sql.
+CREATE TABLE slot_meetings (
+    slot     TEXT NOT NULL,
+    minutes  int4range NOT NULL CHECK (NOT isempty(minutes) AND minutes <@ int4range(0, 7 * 1440)),
+    PRIMARY KEY (slot, minutes)
+);
+
+-- Lets registration_meetings check that a meeting's student is the registration's student.
+ALTER TABLE registrations ADD UNIQUE (id, student_id);
+
+-- The class times of each registration (its offering's slots), copied so the database can compare them.
+-- The exclusion constraint refuses two overlapping rows for one student, even from two transactions
+-- at once: the second insert waits for the first to commit, then fails.
+CREATE TABLE registration_meetings (
+    registration_id  BIGINT NOT NULL,
+    student_id       BIGINT NOT NULL,
+    minutes          int4range NOT NULL,
+    FOREIGN KEY (registration_id, student_id) REFERENCES registrations (id, student_id) ON DELETE CASCADE,
+    EXCLUDE USING gist (student_id WITH =, minutes WITH &&)
+);
+CREATE INDEX idx_registration_meetings_registration ON registration_meetings (registration_id);
