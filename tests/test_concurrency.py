@@ -10,13 +10,12 @@ drop the schema afterwards.
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
 
-from db import get_connection
+from db import get_connection, load_schema
 from main import app, get_db
 
 STUDENTS = 50
@@ -33,13 +32,12 @@ def own_connection():
 @pytest.fixture
 def committed_db():
     """A real, committed schema every connection can see. Dropped when the test ends."""
-    schema = Path(__file__).resolve().parents[1] / "schema.sql"
     with get_connection() as conn:
         # IF EXISTS: clean up if an earlier run was killed before it could drop the schema.
         conn.execute("DROP SCHEMA IF EXISTS seatswap_concurrency CASCADE")
         conn.execute("CREATE SCHEMA seatswap_concurrency")
         conn.execute("SET search_path TO seatswap_concurrency")
-        conn.execute(schema.read_text(encoding="utf-8"))
+        load_schema(conn)
         conn.commit()
         app.dependency_overrides[get_db] = own_connection
         try:

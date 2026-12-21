@@ -28,11 +28,11 @@ from psycopg.rows import dict_row
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
-from db import get_connection  # noqa: E402  (loads .env; never print its values)
+from db import get_connection, load_schema  # noqa: E402  (loads .env; never print its values)
 
 ROOT = Path(tempfile.gettempdir()) / "seatswap-verify"
 CURRENT = ROOT / "current"
-CODE_FILES = ("main.py", "cycles.py", "db.py", "schema.sql")
+CODE_FILES = ("main.py", "cycles.py", "db.py", "ledger.py", "schema.sql", "seeds/vit_timetable.sql")
 SCHEMA_PREFIX = "seatswap_verify_"
 READY_TIMEOUT = 30
 
@@ -315,7 +315,7 @@ def cmd_launch(args) -> None:
     with get_connection() as conn:
         conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(state["schema"])))
         conn.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(state["schema"])))
-        conn.execute((REPO / "schema.sql").read_text(encoding="utf-8"))
+        load_schema(conn)
         state["sentinel_id"] = seed_sentinel(conn, run_id)
     save_state(state)
 

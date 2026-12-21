@@ -4,6 +4,21 @@ Standalone, open-source engine for atomic course-slot exchanges, modeled on VIT'
 Problem it solves: two students agreeing to swap faculties can lose their seats to a third student, because
 dropping and registering are separate operations. SeatSwap makes the swap atomic, including multi-party swaps.
 
+## Direction (approved 2026-12-21, full doc: `docs/superpowers/specs/2026-12-21-project-direction-design.md`)
+
+* Why: students who trade seats today ("have X, want Y" posts in WhatsApp groups) both drop and then re-grab, and
+students refreshing popular faculties snipe the freed seat. SeatSwap is the proof that a registration system can make
+trades atomic, so no seat is ever free. It is meant for the resume and as a pitch to VIT's Software Development Cell.
+A matching app that replaces the WhatsApp posts is a later, separate phase.
+* Never touch VTOP: atomicity needs control of the database, which only VIT has, and driving VTOP would mean handling
+students' passwords.
+* Deadline: completely ready by 2027-01-03. Dec 21-22 timetable clash checking; Dec 23-27 cross-course trades (short
+design session first); Dec 28-30 Week 4 (Locust with a sniper scenario, README, `HOW_IT_WORKS.md`); Dec 31-Jan 3 buffer.
+* Trades: four kinds (other faculty, other slot, other subject in the same slot, other subject and slot) are one
+"hold X, want Y" model, and cycles may mix kinds. Theory and lab of a course move as one unit, and every part of the
+gained unit is clash-checked against what the student keeps.
+* Out of scope: a frontend (FastAPI `/docs` is the demo), credit limits, eligibility and prerequisites.
+
 ## Goals and constraints
 
 * This is a resume project for fresher SDE roles. Engineering depth, tests, and measured results matter more than features.
@@ -29,6 +44,8 @@ three-way swaps are cycles of length 3. Multi-party swaps are found by cycle det
 * `swap\_requests.idempotency\_key` is unique, so a retried request is never applied twice.
 * Swaps run in a single transaction. Use row-level locks taken in a consistent order to avoid deadlocks.
 * `seats\_taken` is updated in the same transaction as the registration change.
+* `schema.sql` holds only generic tables. VIT's timetable rows live in `seeds/vit_timetable.sql`, so another system
+can load its own. `db.load_schema` loads both; tests and the verify skill use it.
 
 ## Plan
 
@@ -90,8 +107,7 @@ throwaway schema to prove features end to end.
 * Docs gap: `docs/HOW_IT_WORKS.md` section 7 still describes the Week 2 two-offering design; multi-party swaps and
 `lock_course` need a write-up (do it with the Week 4 README).
 * Next: timetable clash checking (approved design: `slot_meetings` seeded from the VIT timetable, a btree_gist
-exclusion constraint on each student's class times), then same-slot course trades (to be designed), then Week 4
-(Locust load tests with recorded numbers, README with architecture diagram).
+exclusion constraint on each student's class times), then cross-course trades (see Direction), then Week 4.
 
 ## Working with the author
 

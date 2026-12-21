@@ -52,9 +52,9 @@ Run ids are lowercase letters, digits and dashes, and must be new (`verify.py ru
 What launch does, in order:
 
 1. Picks a free port on 127.0.0.1.
-2. Creates the schema `seatswap_verify_<run id>` in the database named by `.env`, loads `schema.sql` into it, and seeds a
-   **sentinel**: student `__VERIFY__`, course `__VERIFY__` with two zero-capacity offerings, and one `cancelled` swap
-   request keyed `verify-sentinel-<run id>`.
+2. Creates the schema `seatswap_verify_<run id>` in the database named by `.env`, loads `schema.sql` and
+   `seeds/vit_timetable.sql` into it (`db.load_schema`), and seeds a **sentinel**: student `__VERIFY__`, course
+   `__VERIFY__` with two zero-capacity offerings, and one `cancelled` swap request keyed `verify-sentinel-<run id>`.
 3. Starts `python -m uvicorn main:app --host 127.0.0.1 --port <port>` with `PGOPTIONS=-c search_path=<schema>`, so every
    connection the server opens uses this run's schema. Server output goes to `evidence\server.log`.
 4. Waits up to 30 s until every doctor check passes, prints the run id, base URL, schema, evidence folder and git
@@ -68,8 +68,8 @@ commands use when `--run` is omitted. Pass `--run <id>` anyway: it is unambiguou
 Runs are isolated by port and schema, so two can run side by side. When another agent may be running one, always pass
 `--run <id>` and never drive a run you did not launch. `verify.py runs` lists runs (`*` marks the current one).
 
-The server does not reload. After editing `main.py`, `cycles.py`, `db.py` or `schema.sql`, clean up and launch again;
-doctor fails with "code unchanged since launch" until you do.
+The server does not reload. After editing `main.py`, `cycles.py`, `db.py`, `ledger.py`, `schema.sql` or
+`seeds/vit_timetable.sql`, clean up and launch again; doctor fails with "code unchanged since launch" until you do.
 
 ## Doctor
 
@@ -85,7 +85,7 @@ Read-only. Run it first whenever anything looks off. It checks:
   child; launch records the child's pid;
 - `GET /swap-requests/<sentinel id>` returns the sentinel, which proves the server reads this run's schema and not
   `public`;
-- `main.py`, `cycles.py`, `db.py` and `schema.sql` are unchanged since launch.
+- `main.py`, `cycles.py`, `db.py`, `ledger.py`, `schema.sql` and `seeds/vit_timetable.sql` are unchanged since launch.
 
 It prints `OK`/`FAIL` per check and exits 1 if any fails. Do not drive a run that fails doctor; clean it up and relaunch.
 
