@@ -5,14 +5,20 @@ import pytest
 import ledger
 
 
-def add_offering(db, course_id, faculty_name, capacity=1):
+def add_offering(db, course_id, faculty_name, capacity=1, slot_code="A1"):
     return db.execute(
         """
         INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-        VALUES (%s, %s, 'A1', %s)
+        VALUES (%s, %s, %s, %s)
         RETURNING id
         """,
-        (course_id, faculty_name, capacity),
+        (course_id, faculty_name, slot_code, capacity),
+    ).fetchone()[0]
+
+
+def add_course(db, code):
+    return db.execute(
+        "INSERT INTO courses (code, title) VALUES (%s, %s) RETURNING id", (code, code)
     ).fetchone()[0]
 
 
@@ -89,16 +95,7 @@ def test_place_unknown_student_gives_the_seat_back(db, course_id):
 
 def test_place_clashing_offering_gives_the_seat_back(db, student_id, course_id):
     x = add_offering(db, course_id, "Dr. Rao")  # slot A1
-    other_course = db.execute(
-        "INSERT INTO courses (code, title) VALUES ('PHY101', 'Physics') RETURNING id"
-    ).fetchone()[0]
-    lab = db.execute(
-        """
-        INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-        VALUES (%s, 'Dr. Iyer', 'L1+L2', 1) RETURNING id
-        """,
-        (other_course,),
-    ).fetchone()[0]
+    lab = add_offering(db, add_course(db, "PHY101"), "Dr. Iyer", slot_code="L1+L2")
     ledger.place(db, student_id, x)
 
     with pytest.raises(ledger.Clash):
@@ -218,6 +215,57 @@ def test_rotate_undoes_every_move_if_one_fails(db, ring):
 
     assert [held_offering(db, s) for s in (asha, ravi, meera)] == [x, y, z]
     assert (seats(db, x), seats(db, y), seats(db, z)) == (1, 1, 1)
+
+
+def meetings(db, student_id):
+    """The student's saved class times as (start, end) minute pairs, earliest first."""
+    return db.execute(
+        """
+        SELECT lower(minutes), upper(minutes) FROM registration_meetings
+        WHERE student_id = %s ORDER BY minutes
+        """,
+        (student_id,),
+    ).fetchall()
+
+
+A1 = [(480, 530), (3415, 3465)]  # Mon 08:00-08:50, Wed 08:55-09:45
+B1 = [(1920, 1970), (4855, 4905)]  # Tue 08:00-08:50, Thu 08:55-09:45
+
+
+@pytest.fixture
+def two_slots(db, course_id):
+    """Full one-seat offerings x (A1) and y (B1) of one course, held by Asha and Ravi."""
+    x = add_offering(db, course_id, "Dr. X", slot_code="A1")
+    y = add_offering(db, course_id, "Dr. Y", slot_code="B1")
+    asha, ravi = add_student(db, "ASHA"), add_student(db, "RAVI")
+    ledger.place(db, asha, x)
+    ledger.place(db, ravi, y)
+    return x, y, asha, ravi
+
+
+def test_rotate_replaces_the_class_times(db, two_slots):
+    x, y, asha, ravi = two_slots
+    assert (meetings(db, asha), meetings(db, ravi)) == (A1, B1)
+
+    ledger.rotate(db, [(asha, x, y), (ravi, y, x)])
+
+    assert (meetings(db, asha), meetings(db, ravi)) == (B1, A1)
+
+
+def test_rotate_into_a_clash_moves_nobody(db, two_slots):
+    """Ravi also has a lab over A1, so he can't take x; Asha, who could move, stays put too."""
+    x, y, asha, ravi = two_slots
+    lab = add_offering(db, add_course(db, "PHY101"), "Dr. Bose", slot_code="L1+L2")
+    ledger.place(db, ravi, lab)
+    before = meetings(db, ravi)
+
+    with pytest.raises(ledger.Clash):
+        ledger.rotate(db, [(asha, x, y), (ravi, y, x)])
+
+    assert held_offering(db, asha) == x
+    assert meetings(db, asha) == A1
+    assert meetings(db, ravi) == before
+    assert (seats(db, x), seats(db, y)) == (1, 1)
 
 
 def test_rotate_nothing(db, ring):

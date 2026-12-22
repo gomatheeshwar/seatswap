@@ -356,10 +356,13 @@ Step by step, inside `place`:
 3. **Insert the registration** with the course from step 1.
 4. **The insert fails?**
    * `UniqueViolation`: the student already holds an offering in this course → `AlreadyInCourse` → `409`.
-   * `ForeignKeyViolation`: the offering exists (step 1 proved it), so the student must not → `UnknownStudent`
-     → `400`.
+   * `ExclusionViolation`: the offering's class times overlap a class the student already has → `Clash` →
+     `409` (section 6.5).
 
-   Either way the seat taken in step 1 must be given back. That's the job of `with conn.transaction():`,
+   An unknown student is caught just before the insert, when `place` locks the student's row and finds none:
+   `UnknownStudent` → `400`.
+
+   In every case the seat taken in step 1 must be given back. That's the job of `with conn.transaction():`,
    which wraps steps 1–3. An error inside the block undoes **both** the seat change and the insert. They succeed
    or fail together.
 
@@ -492,8 +495,10 @@ A **deadlock** happens when two transactions wait for each other forever:
 The standard cure is to **always lock rows in the same order**. Offerings are always locked before
 registrations, and several offerings always in ascending `id` order:
 
-* Register locks the one **offering** it takes a seat in, then inserts the **registration**. It never waits for a
-  second lock while holding one, so it can't be part of a circle.
+* Register locks the one **offering** it takes a seat in, then the **student** (section 6.5), then inserts the
+  **registration**.
+* A swap locks the course's offerings, then **every student it moves**, lowest `id` first. So everyone takes
+  offerings before students, and students in one order.
 * Drop, swap requests and cancels lock **every offering of the course**, lowest `id` first (`lock_course`), then
   touch registrations or swap requests.
 
@@ -515,6 +520,54 @@ result.
 This matters even more for swaps (section 7). A swap touches several offerings, and two swaps between the same
 pair (X→Y and Y→X) would lock them in opposite orders if each locked its own `from` first. So every swap locks
 all the course's offerings in ascending `id` order, whichever direction it goes.
+
+### 6.5 Timetable clashes: the database refuses them
+
+No student may have two classes at the same time. Slot names can't decide that: A1 and L1+L2 are different names,
+but both cover Monday 08:00. So the check compares real times.
+
+**How the times are stored.** A class time is a range of minutes since Monday 00:00. Monday 08:00-08:50 is
+`[480, 530)`. The `)` means 530 itself is not included, so a class ending at 08:50 doesn't clash with one starting
+at 08:50.
+
+* `slot_meetings` is the timetable: the times of each slot. A1 has two rows, because it meets twice a week.
+* `offering_meetings` is a view that splits `'A1+TA1'` at the `+` and looks up the times of each piece.
+* `registration_meetings` holds a copy of the class times of every registration. The ledger writes it.
+
+**The rule** is one line on `registration_meetings`:
+
+```sql
+EXCLUDE USING gist (student_id WITH =, minutes WITH &&)
+```
+
+Read it as: "refuse a row if another row has the same student **and** an overlapping time" (`&&` means overlaps).
+It is like `UNIQUE`, but with "overlaps" in place of "equals". The `btree_gist` extension lets one constraint mix
+the two.
+
+**Why not check in Python?** Two requests for the same student in different courses share no offering, so the
+offering locks don't make them wait for each other. Both would look at the timetable, see no clash, and both would
+register. This is called **write skew**. The constraint sees both rows, so only one can be saved.
+
+**Why is there a lock on the student as well?** PostgreSQL inserts the row first and checks the constraint second.
+Two inserts at the same moment can each find the other's row and wait for it: a deadlock. In a probe of
+two simultaneous registers this happened in 22 of 2,031 races, and one student got a `500`. Now `place` and
+`rotate` lock the student's row before writing times, so the second request waits, then gets a clean `409`. The same
+probe then ran 4,000 races with no deadlock. The constraint is what keeps the data right; the lock only turns a
+crash into a proper answer.
+
+**Clashes in swaps** are caught at three points:
+
+1. **When the request is made.** If `to_offering` overlaps one of the student's *other* courses → `409`. The offering
+   they are giving up doesn't count.
+2. **When looking for a cycle.** `usable_requests` expires pending requests that clash with something the student
+   registered for since asking, so the search never builds a cycle on them.
+3. **When moving.** A student can still register a clashing course between points 2 and 3, because that course has
+   its own locks. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the new request is saved
+   as `pending`.
+
+**How it is tested.** One student registers for 10 clashing courses at once: exactly one succeeds. With the
+constraint removed on purpose, all 10 succeed, so the test does catch the bug. Another test races 10 swaps against
+10 registrations that clash with them: each student ends up with one or the other, never both.
 
 ---
 
@@ -693,7 +746,8 @@ swap may have executed it while cancel was waiting.
 **A drop cancels too.** When a student drops an offering, their pending requests to give it up are cancelled
 in the same transaction. Those requests could never run anyway. Before this change they sat as `pending` until
 some later swap search marked them `expired`. Now that a drop cleans up after itself, expiry is a safety net
-for registrations removed outside the API. It becomes important again once timetable clashes are checked.
+for registrations removed outside the API. Expiry also covers requests that clash with a course the student has
+registered for since asking (section 6.5).
 
 ---
 
@@ -936,8 +990,10 @@ Know these. An interviewer will respect you for naming them yourself.
    handled now (section 7.7). Anyone who knows a request's id can cancel it, because the system has no logins
    by design.
 
-6. **FFCS slot clashes aren't modeled yet.** Two courses at overlapping times aren't detected, through either a
-   register or a faculty swap into another slot. This is the next piece of work, using the real VIT timetable.
+6. **Fixed: slot clashes weren't detected.** Registers and swaps that would give a student two classes at the same
+   time are now refused (section 6.5). One limit is left: if a clash appears in the instant between finding a cycle and
+   moving its students, the new request stays `pending` even if another cycle would have worked. The next request in
+   the course searches again.
 
 ---
 
@@ -988,8 +1044,8 @@ Try answering out loud before reading the model answer.
    If the insert fails, rolling back to the savepoint gives the seat back and leaves the connection usable.
 
 5. **What is a deadlock and how does the code avoid it?**
-   Two transactions each waiting on the other's lock. We always lock the offering before the registration, so
-   locks are taken in one consistent order and can't form a cycle.
+   Two transactions each waiting on the other's lock. We always lock offerings, then students, then touch
+   registrations, and lock several rows of a kind lowest id first. One consistent order can't form a cycle.
 
 6. **How do your tests avoid touching real data?**
    Each test runs inside a transaction that is always rolled back, in a separate `seatswap_test` schema built
@@ -1028,6 +1084,14 @@ Try answering out loud before reading the model answer.
     Only if the state can change in between. Both offering locks are held from the check to the act, so no
     register, drop or swap on those offerings can run in the middle. The checks on how many rows each update
     changed are a backstop: if the locking ever broke, the swap would fail and roll back instead of half-running.
+
+14. **How do you stop a student from having two classes at once, even if both requests arrive together?**
+    An exclusion constraint on the class times refuses overlapping rows for one student. Checking in Python isn't
+    enough: the two requests touch different courses, so neither sees the other's uncommitted registration.
+
+15. **If the constraint guarantees it, why also lock the student's row?**
+    The constraint keeps the data right, but two simultaneous inserts can deadlock on it, and one gets a 500. The
+    lock makes them take turns, so the loser gets a clear 409.
 
 ---
 

@@ -69,6 +69,21 @@ def lock_course(conn: psycopg.Connection, offering_id: int) -> None:
     )
 
 
+def _lock_students(conn: psycopg.Connection, student_ids: list[int]) -> int:
+    """Lock the students' rows, lowest id first, and return how many exist.
+
+    Taken before writing any class times, and always after the offering locks. The exclusion
+    constraint alone would keep clashes out, but PostgreSQL inserts a row before checking it, so two
+    simultaneous inserts for one student can each wait for the other: a deadlock. With this lock the
+    second one waits before inserting, then gets a clean Clash. Lowest id first, so two swaps in
+    different courses that share students can't deadlock either.
+    (NO KEY UPDATE, so inserting rows that merely refer to the student doesn't have to wait.)
+    """
+    return conn.execute(
+        "SELECT 1 FROM students WHERE id = ANY(%s) ORDER BY id FOR NO KEY UPDATE", (student_ids,)
+    ).rowcount
+
+
 def place(conn: psycopg.Connection, student_id: int, offering_id: int) -> Placement:
     """Give the student a seat in the offering, if one is free, and register them in it."""
     try:
@@ -94,6 +109,9 @@ def place(conn: psycopg.Connection, student_id: int, offering_id: int) -> Placem
                     raise UnknownOffering("Offering does not exist")
                 raise OfferingFull("Offering is full")
 
+            if _lock_students(conn, [student_id]) == 0:
+                raise UnknownStudent("Student does not exist")
+
             course_id = seat[0]
             row = conn.execute(
                 """
@@ -104,24 +122,30 @@ def place(conn: psycopg.Connection, student_id: int, offering_id: int) -> Placem
                 (student_id, course_id, offering_id),
             ).fetchone()
             # After the registration, so "already registered for this course" wins over a clash.
-            # The exclusion constraint on registration_meetings refuses times that overlap the student's others.
-            conn.execute(
-                """
-                INSERT INTO registration_meetings (registration_id, student_id, minutes)
-                SELECT %s, %s, minutes FROM offering_meetings WHERE offering_id = %s
-                """,
-                (row[0], student_id, offering_id),
-            )
+            _save_meetings(conn, row[0], student_id, offering_id)
     except psycopg.errors.ExclusionViolation:
         raise Clash("Offering clashes with the student's timetable") from None
     except psycopg.errors.UniqueViolation:
         # UNIQUE (student_id, course_id): one offering per course per student.
         raise AlreadyInCourse("Student is already registered for this course") from None
-    except psycopg.errors.ForeignKeyViolation:
-        # The offering was found above, so the missing row must be the student.
-        raise UnknownStudent("Student does not exist") from None
 
     return Placement(row[0], course_id)
+
+
+def _save_meetings(
+    conn: psycopg.Connection, registration_id: int, student_id: int, offering_id: int
+) -> None:
+    """Copy the offering's class times to the registration.
+
+    The exclusion constraint on registration_meetings refuses times that overlap the student's others.
+    """
+    conn.execute(
+        """
+        INSERT INTO registration_meetings (registration_id, student_id, minutes)
+        SELECT %s, %s, minutes FROM offering_meetings WHERE offering_id = %s
+        """,
+        (registration_id, student_id, offering_id),
+    )
 
 
 def remove(conn: psycopg.Connection, registration_id: int) -> Removal:
@@ -161,6 +185,8 @@ def rotate(conn: psycopg.Connection, moves: list[tuple[int, int, int]]) -> None:
     offering loses as many students as it gains, seats_taken never changes, and no seat is ever free
     for anyone outside the moves to take. That is why full offerings can swap. A swap cycle is always
     balanced; anything else is a bug in the caller and raises ValueError before anyone moves.
+
+    Raises Clash, with nobody moved, if a move would give a student two classes at the same time.
     """
     students = [student_id for student_id, _, _ in moves]
     if len(set(students)) != len(students):
@@ -171,16 +197,26 @@ def rotate(conn: psycopg.Connection, moves: list[tuple[int, int, int]]) -> None:
         return
 
     lock_course(conn, moves[0][1])
-    with conn.transaction():  # all the moves, or none of them
-        for student_id, from_id, to_id in moves:
-            _move(conn, student_id, from_id, to_id)
+    try:
+        with conn.transaction():  # all the moves, or none of them
+            _lock_students(conn, students)
+            for student_id, from_id, to_id in moves:
+                _move(conn, student_id, from_id, to_id)
+    except psycopg.errors.ExclusionViolation:
+        raise Clash("A move clashes with a student's timetable") from None
 
 
 def _move(conn: psycopg.Connection, student_id: int, from_id: int, to_id: int) -> None:
     moved = conn.execute(
-        "UPDATE registrations SET offering_id = %s WHERE student_id = %s AND offering_id = %s",
+        """
+        UPDATE registrations SET offering_id = %s WHERE student_id = %s AND offering_id = %s
+        RETURNING id
+        """,
         (to_id, student_id, from_id),
-    ).rowcount
-    if moved != 1:
+    ).fetchone()
+    if moved is None:
         # Can't happen while the course locks are held; if it does, the caller has a bug.
         raise RuntimeError(f"student {student_id} does not hold offering {from_id}")
+    # Old times out before new times in, so the two offerings may overlap each other.
+    conn.execute("DELETE FROM registration_meetings WHERE registration_id = %s", moved)
+    _save_meetings(conn, moved[0], student_id, to_id)
