@@ -98,7 +98,7 @@ Without the lock, the cancel-vs-swap race test failed 3 of 5 runs (500s, and a s
 moved). A drop cancels the student's pending requests from that offering in the same transaction, so expiry is now a
 safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
 removed). Register racing a drop of the last seat is tested.
-* Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations or
+* Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations, their meetings or
 `seats_taken`. `place` (register), `remove` (drop, under the course lock) and `rotate` (a swap; refuses unbalanced
 moves or a student listed twice). It knows nothing about HTTP or swap requests: it raises `LedgerError` subclasses,
 which one exception handler in `main.py` maps to 400/404/409, and the drop route cancels swap requests itself.
