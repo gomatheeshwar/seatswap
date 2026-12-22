@@ -1,4 +1,4 @@
-"""The registration ledger: the only code that creates, moves or deletes registrations or changes seats_taken.
+"""The registration ledger: the only code that writes registrations, their meetings, or seats_taken.
 
 Every change keeps each offering's seats_taken equal to the number of registrations in it. The ledger knows
 nothing about HTTP or swap requests, so any booking system could use it. Every function runs inside the
@@ -33,6 +33,10 @@ class UnknownOffering(LedgerError):
 
 class RegistrationNotFound(LedgerError):
     pass
+
+
+class Clash(LedgerError):
+    """The offering's class times overlap a class the student already holds."""
 
 
 class Placement(NamedTuple):
@@ -99,6 +103,17 @@ def place(conn: psycopg.Connection, student_id: int, offering_id: int) -> Placem
                 """,
                 (student_id, course_id, offering_id),
             ).fetchone()
+            # After the registration, so "already registered for this course" wins over a clash.
+            # The exclusion constraint on registration_meetings refuses times that overlap the student's others.
+            conn.execute(
+                """
+                INSERT INTO registration_meetings (registration_id, student_id, minutes)
+                SELECT %s, %s, minutes FROM offering_meetings WHERE offering_id = %s
+                """,
+                (row[0], student_id, offering_id),
+            )
+    except psycopg.errors.ExclusionViolation:
+        raise Clash("Offering clashes with the student's timetable") from None
     except psycopg.errors.UniqueViolation:
         # UNIQUE (student_id, course_id): one offering per course per student.
         raise AlreadyInCourse("Student is already registered for this course") from None

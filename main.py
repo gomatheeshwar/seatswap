@@ -17,6 +17,7 @@ app = FastAPI(title="SeatSwap")
 LEDGER_ERROR_STATUS = {
     ledger.OfferingFull: status.HTTP_409_CONFLICT,
     ledger.AlreadyInCourse: status.HTTP_409_CONFLICT,
+    ledger.Clash: status.HTTP_409_CONFLICT,
     ledger.UnknownStudent: status.HTTP_400_BAD_REQUEST,
     ledger.UnknownOffering: status.HTTP_400_BAD_REQUEST,
     ledger.RegistrationNotFound: status.HTTP_404_NOT_FOUND,
@@ -279,7 +280,7 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
-            "description": "Offering is full, or student already registered for this course",
+            "description": "Offering is full, student already registered for this course, or a timetable clash",
         },
     },
 )

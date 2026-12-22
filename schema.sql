@@ -90,3 +90,10 @@ CREATE TABLE registration_meetings (
     EXCLUDE USING gist (student_id WITH =, minutes WITH &&)
 );
 CREATE INDEX idx_registration_meetings_registration ON registration_meetings (registration_id);
+
+-- Each offering's class times: its slot_code split at '+' ('A1+TA1' -> A1, TA1), joined to the timetable.
+-- The one place that turns a slot_code into times, used whenever a registration's meetings are written or checked.
+CREATE VIEW offering_meetings AS
+SELECT o.id AS offering_id, m.minutes
+FROM offerings o
+JOIN slot_meetings m ON m.slot = ANY (string_to_array(o.slot_code, '+'));

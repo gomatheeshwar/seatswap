@@ -87,6 +87,27 @@ def test_place_unknown_student_gives_the_seat_back(db, course_id):
     assert seats(db, x) == 0
 
 
+def test_place_clashing_offering_gives_the_seat_back(db, student_id, course_id):
+    x = add_offering(db, course_id, "Dr. Rao")  # slot A1
+    other_course = db.execute(
+        "INSERT INTO courses (code, title) VALUES ('PHY101', 'Physics') RETURNING id"
+    ).fetchone()[0]
+    lab = db.execute(
+        """
+        INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
+        VALUES (%s, 'Dr. Iyer', 'L1+L2', 1) RETURNING id
+        """,
+        (other_course,),
+    ).fetchone()[0]
+    ledger.place(db, student_id, x)
+
+    with pytest.raises(ledger.Clash):
+        ledger.place(db, student_id, lab)
+
+    assert seats(db, lab) == 0  # the savepoint undid the seat and the registration
+    assert held_offering(db, student_id) == x
+
+
 def test_place_unknown_offering(db, student_id):
     with pytest.raises(ledger.UnknownOffering):
         ledger.place(db, student_id, 999_999)
