@@ -56,9 +56,9 @@ can load its own. `db.load_schema` loads both; tests and the verify skill use it
 
 ## Status
 
-As of 2026-12-21 (Weeks 1, 2 and 3 done, including the Week 3 loose ends, plus the registration ledger refactor):
+As of 2026-12-22 (Weeks 1, 2 and 3 done, plus the registration ledger refactor and timetable clash checking):
 
-* Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database (all five tables exist).
+* Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database.
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
 `.env.example` shows the expected keys.
 * Done: `POST /students`, `POST /courses`, `POST /offerings` in `main.py`. Request models share an `InputModel` base
@@ -69,7 +69,7 @@ savepoint, so a failed insert gives the seat back. Drop locks every offering of 
 (`lock_course`, the same locks swaps take), deletes the registration and gives the seat back to the offering it was
 really in; a swap can't move it while the course is locked, so there is no retry loop. Offerings are always locked
 before registrations (consistent lock order).
-* Done: 109 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 156 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
@@ -106,8 +106,16 @@ Tested directly in `tests/test_ledger.py`. The `verify-seatswap` skill (`.claude
 throwaway schema to prove features end to end.
 * Docs gap: `docs/HOW_IT_WORKS.md` section 7 still describes the Week 2 two-offering design; multi-party swaps and
 `lock_course` need a write-up (do it with the Week 4 README).
-* Next: timetable clash checking (approved design: `slot_meetings` seeded from the VIT timetable, a btree_gist
-exclusion constraint on each student's class times), then cross-course trades (see Direction), then Week 4.
+* Done: timetable clash checking (`docs/HOW_IT_WORKS.md` section 6.5). `slot_meetings` holds the VIT timetable, the
+ledger copies each registration's class times into `registration_meetings`, and a btree_gist exclusion constraint there
+refuses overlaps (`ledger.Clash`, 409). `POST /offerings` checks slot codes. A swap request into a clash gets 409;
+`usable_requests` expires pending requests that clash since; a clash that appears mid-swap moves nobody and leaves the
+new request pending. `place` and `rotate` also lock the student rows, lowest id first, after the offering locks: with
+the constraint alone, 22 of 2,031 simultaneous registers for one student deadlocked (500); with the lock, 0 of 4,000.
+Without the constraint, 10 clashing courses registered at once all succeed, so the race test does catch it.
+* Done: the dev database was reloaded with the new schema and the VIT timetable on 2026-12-22. After a later schema change
+it must be reloaded again (drops dev data: confirm with the author first).
+* Next: cross-course trades (see Direction; short design session first), then Week 4.
 
 ## Working with the author
 

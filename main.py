@@ -364,7 +364,8 @@ def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
             "description": "Student does not hold from_offering, already has a pending request "
-            "from it, or the idempotency key was used for a different request",
+            "from it, to_offering clashes with their timetable, or the idempotency key was used "
+            "for a different request",
         },
     },
 )
@@ -405,6 +406,23 @@ def create_swap_request(
                 detail="to_offering is in a different course",
             )
 
+        # Only their other courses count: the swap takes them out of from_offering.
+        clash = conn.execute(
+            """
+            SELECT 1 FROM offering_meetings AS wanted
+            JOIN registration_meetings AS held ON held.minutes && wanted.minutes
+            JOIN registrations AS r ON r.id = held.registration_id
+            WHERE wanted.offering_id = %s AND r.student_id = %s AND r.course_id <> %s
+            LIMIT 1
+            """,
+            (swap.to_offering_id, swap.student_id, held[0]),
+        ).fetchone()
+        if clash is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="to_offering clashes with the student's timetable",
+            )
+
         try:
             with conn.transaction():
                 row = conn.execute(
@@ -434,39 +452,42 @@ def create_swap_request(
             return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
 
         new_edge = SwapEdge(row[0], swap.from_offering_id, swap.to_offering_id)
-        executed = execute_cycle(conn, course_id=held[0], new=new_edge)
-
-    return SwapRequest(
-        id=row[0], status="executed" if executed else "pending", **swap.model_dump()
-    )
+        execute_cycle(conn, course_id=held[0], new=new_edge)
+        return swap_request_by_id(conn, new_edge.request_id)
 
 
-def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bool:
-    """Run the shortest swap cycle that includes the new request, if there is one.
+def usable_requests(conn: psycopg.Connection, course_id: int) -> list[tuple[int, int, int, int]]:
+    """Expire the course's pending requests that can't run, and return the rest, oldest first.
 
-    Every student in the cycle moves along their request, all in the caller's transaction:
-    either everyone moves or, if anything fails, nobody does. The caller must hold the locks
-    on every offering of the course.
+    Each is (request_id, student_id, from_offering, to_offering). A request can't run if:
+    - its student no longer holds from_offering. A drop cancels such requests already, so this is a
+      safety net (say, a registration removed outside the API).
+    - to_offering clashes with another course the student has registered for since asking.
+    Leaving one in the graph would let the search build a cycle that can't be carried out.
     """
-    # Expire requests whose student no longer holds the offering they offered. A drop cancels
-    # them already, so this is a safety net (say, a registration removed outside the API): such
-    # a request could never run, and leaving it in the graph would let the search build a cycle
-    # that can't be carried out.
     conn.execute(
         """
         UPDATE swap_requests AS s SET status = 'expired', updated_at = now()
         FROM offerings AS o
         WHERE o.id = s.from_offering_id AND o.course_id = %s AND s.status = 'pending'
-          AND NOT EXISTS (
-              SELECT 1 FROM registrations AS r
-              WHERE r.student_id = s.student_id AND r.offering_id = s.from_offering_id
+          AND (
+              NOT EXISTS (
+                  SELECT 1 FROM registrations AS r
+                  WHERE r.student_id = s.student_id AND r.offering_id = s.from_offering_id
+              )
+              OR EXISTS (
+                  SELECT 1 FROM offering_meetings AS wanted
+                  JOIN registration_meetings AS held ON held.minutes && wanted.minutes
+                  JOIN registrations AS r ON r.id = held.registration_id
+                  WHERE wanted.offering_id = s.to_offering_id
+                    AND r.student_id = s.student_id AND r.course_id <> o.course_id
+              )
           )
         """,
         (course_id,),
     )
 
-    # Every request still pending in this course, oldest first (find_cycle relies on the order).
-    rows = conn.execute(
+    return conn.execute(
         """
         SELECT s.id, s.student_id, s.from_offering_id, s.to_offering_id
         FROM swap_requests AS s
@@ -476,19 +497,37 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bo
         """,
         (course_id,),
     ).fetchall()
+
+
+def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> None:
+    """Run the shortest swap cycle that includes the new request, if there is one.
+
+    Every student in the cycle moves along their request, all in the caller's transaction:
+    either everyone moves or, if anything fails, nobody does. The requests' status says what
+    happened. The caller must hold the locks on every offering of the course.
+    """
+    rows = usable_requests(conn, course_id)
     student_of = {request_id: student_id for request_id, student_id, _, _ in rows}
     pending = [SwapEdge(request_id, from_id, to_id) for request_id, _, from_id, to_id in rows]
+    if new.request_id not in student_of:
+        return  # expired: the student took a clashing class just after the request was checked
 
     cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
     if cycle is None:
-        return False
+        return
 
     # The swap itself. A cycle is balanced (every offering in it loses one student and gains one),
     # so the ledger accepts it and no seat is ever free for a student outside the cycle to take.
-    ledger.rotate(
-        conn,
-        [(student_of[edge.request_id], edge.from_offering, edge.to_offering) for edge in cycle],
-    )
+    try:
+        ledger.rotate(
+            conn,
+            [(student_of[edge.request_id], edge.from_offering, edge.to_offering) for edge in cycle],
+        )
+    except ledger.Clash:
+        # The course locks don't stop a student registering in another course, so one of them took a
+        # clashing class after usable_requests looked. Nobody moved. The new request waits as
+        # pending, and the next search expires the one that clashes.
+        return
 
     request_ids = [edge.request_id for edge in cycle]
     marked = conn.execute(
@@ -500,7 +539,6 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> bo
     ).rowcount
     if marked != len(cycle):
         raise RuntimeError("a swap request changed while its offerings were locked")
-    return True
 
 
 @app.get(

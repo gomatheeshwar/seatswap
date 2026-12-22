@@ -2,16 +2,23 @@ import psycopg
 import pytest
 
 import ledger
+import main
 
 
-def add_offering(db, course_id, faculty_name, capacity=60):
+def add_offering(db, course_id, faculty_name, capacity=60, slot_code="A1"):
     return db.execute(
         """
         INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-        VALUES (%s, %s, 'A1', %s)
+        VALUES (%s, %s, %s, %s)
         RETURNING id
         """,
-        (course_id, faculty_name, capacity),
+        (course_id, faculty_name, slot_code, capacity),
+    ).fetchone()[0]
+
+
+def add_course(db, code):
+    return db.execute(
+        "INSERT INTO courses (code, title) VALUES (%s, %s) RETURNING id", (code, code)
     ).fetchone()[0]
 
 
@@ -447,6 +454,143 @@ def test_stale_request_is_expired_and_never_used_in_a_cycle(client, db, course_i
     assert held_offering(db, asha) == y
     assert held_offering(db, kiran) == z
     assert held_offering(db, meera) == x
+
+
+# ---------- timetable clashes ----------
+
+
+@pytest.fixture
+def two_slots(client, db, course_id):
+    """Like full_pair, but in different slots: Asha holds x (A1), Ravi holds y (B1).
+
+    Also returns a lab of another course, on Tue 08:00-09:40, which overlaps B1 but not A1.
+    """
+    x = add_offering(db, course_id, "Dr. Rao", capacity=1, slot_code="A1")
+    y = add_offering(db, course_id, "Dr. Iyer", capacity=1, slot_code="B1")
+    lab = add_offering(db, add_course(db, "PHY101"), "Dr. Bose", slot_code="L7+L8")
+    asha = add_student(db, "ASHA")
+    ravi = add_student(db, "RAVI")
+    register(client, asha, x)
+    register(client, ravi, y)
+    return x, y, lab, asha, ravi
+
+
+def held_offerings(db, student_id):
+    rows = db.execute(
+        "SELECT offering_id FROM registrations WHERE student_id = %s", (student_id,)
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def test_request_for_a_clashing_offering_is_rejected(client, db, two_slots):
+    x, y, lab, asha, _ = two_slots
+    register(client, asha, lab)
+
+    response = client.post("/swap-requests", json=swap_body(asha, x, y))
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "to_offering clashes with the student's timetable"}
+    assert request_count(db) == 0
+
+
+def test_wanted_offering_may_overlap_the_one_given_up(client, db, student_id, course_id):
+    """The student leaves from_offering, so its times don't count against to_offering."""
+    x = add_offering(db, course_id, "Dr. Rao", slot_code="A1")
+    y = add_offering(db, course_id, "Dr. Iyer", slot_code="L1+L2")  # covers A1's Monday class
+    register(client, student_id, x)
+
+    response = client.post("/swap-requests", json=swap_body(student_id, x, y))
+
+    assert response.status_code == 201
+
+
+def test_swap_between_slots_moves_the_class_times_too(client, db, two_slots):
+    x, y, lab, asha, ravi = two_slots
+    client.post("/swap-requests", json=swap_body(asha, x, y, key="asha"))
+
+    swap = client.post("/swap-requests", json=swap_body(ravi, y, x, key="ravi"))
+
+    assert swap.json()["status"] == "executed"
+    # Asha is now in B1, which the lab overlaps; Ravi has left B1, so the lab is fine for him.
+    clash = client.post("/registrations", json={"student_id": asha, "offering_id": lab})
+    assert clash.status_code == 409
+    register(client, ravi, lab)
+
+
+def test_request_that_clashes_since_it_was_made_is_expired_and_skipped(
+    client, db, course_id, two_slots
+):
+    """Asha's request is older than Meera's, but Asha has since registered a lab that overlaps y."""
+    x, y, lab, asha, ravi = two_slots
+    db.execute("UPDATE offerings SET capacity = 2 WHERE id = %s", (x,))
+    meera = add_student(db, "MEERA")
+    register(client, meera, x)
+    asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
+    meera_request = client.post("/swap-requests", json=swap_body(meera, x, y, key="m")).json()
+    register(client, asha, lab)
+
+    response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
+
+    assert response.json()["status"] == "executed"
+    assert status_of(client, asha_request["id"]) == "expired"
+    assert status_of(client, meera_request["id"]) == "executed"
+    assert held_offerings(db, asha) == {x, lab}
+    assert held_offering(db, meera) == y
+
+
+def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
+    client, db, two_slots, monkeypatch
+):
+    """Asha registers the lab after the search has picked her request but before anyone moves.
+
+    The database refuses her move, so nobody moves, and Ravi's request is saved as pending.
+    """
+    x, y, lab, asha, ravi = two_slots
+    asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
+    real_find_cycle = main.find_cycle
+
+    def find_cycle_then_register(*args, **kwargs):
+        cycle = real_find_cycle(*args, **kwargs)
+        ledger.place(db, asha, lab)
+        return cycle
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "find_cycle", find_cycle_then_register)
+        response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "pending"
+    assert status_of(client, response.json()["id"]) == "pending"
+    assert status_of(client, asha_request["id"]) == "pending"  # the next search expires it
+    assert held_offerings(db, asha) == {x, lab}
+    assert held_offerings(db, ravi) == {y}
+    assert (seats(db, x), seats(db, y)) == (1, 1)
+
+
+def test_new_request_that_clashes_before_the_search_is_expired(
+    client, db, two_slots, monkeypatch
+):
+    """Asha registers the lab after her request passed its checks but before the search runs.
+
+    Ravi's request would complete her swap, but hers can't run any more: the answer must say so.
+    """
+    x, y, lab, asha, ravi = two_slots
+    ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r")).json()
+    real_usable_requests = main.usable_requests
+
+    def register_then_usable_requests(conn, course_id):
+        ledger.place(db, asha, lab)
+        return real_usable_requests(conn, course_id)
+
+    monkeypatch.setattr(main, "usable_requests", register_then_usable_requests)
+
+    response = client.post("/swap-requests", json=swap_body(asha, x, y, key="a"))
+
+    assert response.status_code == 201
+    assert response.json()["status"] == "expired"
+    assert status_of(client, response.json()["id"]) == "expired"
+    assert status_of(client, ravi_request["id"]) == "pending"
+    assert held_offerings(db, asha) == {x, lab}
 
 
 # ---------- cancelling ----------

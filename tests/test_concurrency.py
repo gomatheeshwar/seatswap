@@ -42,6 +42,8 @@ def committed_db():
         app.dependency_overrides[get_db] = own_connection
         try:
             yield conn
+            conn.rollback()
+            assert no_clashes(conn)  # whatever a test raced, no student may end up double-booked
         finally:
             del app.dependency_overrides[get_db]
             conn.rollback()
@@ -508,3 +510,160 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
     ).fetchone()[0] == 0
     assert (seats_taken(db, x), seats_taken(db, y), seats_taken(db, z)) == (1, 1, 0)
     assert counts_match(db)
+
+
+# ---------- timetable clashes ----------
+
+
+def no_clashes(db):
+    """True if no student holds two classes that overlap, worked out from the offerings' slots.
+
+    It doesn't trust registration_meetings, so it also catches saved times that are out of step.
+    """
+    overlapping = db.execute(
+        """
+        SELECT a.student_id FROM registrations AS a
+        JOIN registrations AS b ON b.student_id = a.student_id AND b.id > a.id
+        JOIN offering_meetings AS am ON am.offering_id = a.offering_id
+        JOIN offering_meetings AS bm ON bm.offering_id = b.offering_id
+        WHERE am.minutes && bm.minutes
+        """
+    ).fetchall()
+    return overlapping == []
+
+
+def add_slot_offering(db, code, slot_code, capacity=1, faculty_name="Dr. Rao"):
+    """An offering in the given slot, creating its course if needed."""
+    course_id = db.execute(
+        """
+        INSERT INTO courses (code, title) VALUES (%s, %s)
+        ON CONFLICT (code) DO UPDATE SET title = excluded.title RETURNING id
+        """,
+        (code, code),
+    ).fetchone()[0]
+    return db.execute(
+        """
+        INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
+        VALUES (%s, %s, %s, %s) RETURNING id
+        """,
+        (course_id, faculty_name, slot_code, capacity),
+    ).fetchone()[0]
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_one_student_registers_ten_clashing_courses_at_once(committed_db, attempt):
+    """Ten different courses, so no seat or course lock is shared: only the timetable can refuse."""
+    db = committed_db
+    slots = ["A1", "L1+L2"] * 5  # both cover Mon 08:00
+    offerings = [add_slot_offering(db, f"C{n}", slot) for n, slot in enumerate(slots)]
+    [asha] = add_students(db, 1)
+    db.commit()
+
+    responses = send_together(
+        [("POST", "/registrations", {"student_id": asha, "offering_id": o}) for o in offerings]
+    )
+
+    assert Counter(r.status_code for r in responses) == {201: 1, 409: 9}
+    assert sum(seats_taken(db, o) for o in offerings) == 1
+    assert counts_match(db)
+    assert no_clashes(db)
+
+
+def lock_student(conn, student_id, wait=True):
+    """Lock the student's row as the ledger does. With wait=False, return False if it is taken."""
+    return conn.execute(
+        "SELECT 1 FROM seatswap_concurrency.students WHERE id = %s FOR NO KEY UPDATE"
+        + ("" if wait else " SKIP LOCKED"),
+        (student_id,),
+    ).fetchone() is not None
+
+
+def test_registers_of_one_student_queue_up(committed_db):
+    """Clashing registers must wait for each other on the student's row, not on the constraint.
+
+    PostgreSQL inserts a row and only then checks the exclusion constraint, so two inserts at the
+    same moment can each find the other and wait for it: a deadlock, and a 500 for one of them.
+    That happens in about 1 race in 100, so this test checks the queue that prevents it instead.
+    """
+    db = committed_db
+    offerings = [add_slot_offering(db, f"C{n}", "A1") for n in range(5)]
+    [asha] = add_students(db, 1)
+    db.commit()
+
+    def register(offering_id):
+        client = TestClient(app, raise_server_exceptions=False)
+        body = {"student_id": asha, "offering_id": offering_id}
+        return client.post("/registrations", json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=5) as pool, get_connection() as blocker:
+        lock_student(blocker, asha)
+        results = pool.map(register, offerings)
+        wait_until_blocked(db, 5, timeout=10)
+        blocker.commit()
+        assert Counter(results) == {201: 1, 409: 4}
+    assert no_clashes(db)
+
+
+def test_swap_locks_its_students_lowest_id_first(committed_db):
+    """Two swaps in different courses can share students. If both lock them in the same order,
+    neither can hold a student the other needs while waiting for one it holds.
+
+    Here a blocker holds the lower id, and the swap is closed by the higher one, so a swap that
+    locked students in cycle order would already be holding the higher id while it waits.
+    """
+    db = committed_db
+    x, y = add_sections(db, capacity=1, count=2)
+    asha, ravi = add_students(db, 2)  # asha has the lower id
+    db.commit()
+    register_all([asha], x)
+    register_all([ravi], y)
+    TestClient(app).post("/swap-requests", json=swap_body(asha, x, y, "asha"))
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        get_connection() as blocker,
+        get_connection() as other,
+    ):
+        lock_student(blocker, asha)
+        swap = pool.submit(
+            TestClient(app, raise_server_exceptions=False).post,
+            "/swap-requests",
+            json=swap_body(ravi, y, x, "ravi"),
+        )
+        wait_until_blocked(db, 1, timeout=10)
+        ravi_is_free = lock_student(other, ravi, wait=False)
+        other.rollback()
+        blocker.commit()
+        assert swap.result().json()["status"] == "executed"
+    assert ravi_is_free
+
+
+def test_swaps_racing_registrations_that_clash_with_them(committed_db):
+    """10 students each ask for a swap that would execute, and register a lab over the slot they
+    would get, all at once. Each ends up with the swap or the lab, never both and never neither.
+    """
+    db = committed_db
+    x = add_slot_offering(db, "CS102", "A1", capacity=10, faculty_name="Dr. X")
+    y = add_slot_offering(db, "CS102", "B1", capacity=10, faculty_name="Dr. Y")
+    lab = add_slot_offering(db, "PHY101", "L7+L8", capacity=10)  # overlaps B1, not A1
+    students = add_students(db, 20)
+    db.commit()
+    in_x, in_y = students[:10], students[10:]
+    register_all(in_x, x)
+    register_all(in_y, y)
+    setup = TestClient(app)
+    for s in in_y:
+        assert setup.post("/swap-requests", json=swap_body(s, y, x, f"y-{s}")).status_code == 201
+
+    responses = send_together(
+        [("POST", "/swap-requests", swap_body(s, x, y, f"x-{s}")) for s in in_x]
+        + [("POST", "/registrations", {"student_id": s, "offering_id": lab}) for s in in_x]
+    )
+    swaps, labs = responses[:10], responses[10:]
+
+    assert {r.status_code for r in responses} <= {201, 409}
+    for swap, registered in zip(swaps, labs):
+        swapped = swap.status_code == 201 and swap.json()["status"] == "executed"
+        assert swapped != (registered.status_code == 201)
+    assert counts_match(db)
+    assert no_clashes(db)
