@@ -51,23 +51,26 @@ CREATE TABLE registrations (
 
 CREATE TYPE swap_status AS ENUM ('pending', 'executed', 'cancelled', 'expired');
 
--- "I hold from_offering and want to_offering (same course)."
--- Multi-party swaps are found later as cycles in the graph of these requests.
+-- "I hold this unit and want that one", in any course. A unit is a theory class with one of its labs, or
+-- a single offering with no lab. Multi-party swaps are cycles in the graph of these requests.
 CREATE TABLE swap_requests (
     id               BIGSERIAL PRIMARY KEY,
     student_id       BIGINT NOT NULL REFERENCES students(id),
-    from_offering_id BIGINT NOT NULL REFERENCES offerings(id),
-    to_offering_id   BIGINT NOT NULL REFERENCES offerings(id),
+    from_offering_id     BIGINT NOT NULL REFERENCES offerings(id),
+    from_lab_offering_id BIGINT REFERENCES offerings(id),
+    to_offering_id       BIGINT NOT NULL REFERENCES offerings(id),
+    to_lab_offering_id   BIGINT REFERENCES offerings(id),
     status           swap_status NOT NULL DEFAULT 'pending',
     idempotency_key  TEXT NOT NULL UNIQUE,        -- a retried request is never applied twice
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CHECK (from_offering_id <> to_offering_id)
+    -- IS DISTINCT FROM is <> that also works when a lab is null. Changing only the lab is a real trade.
+    CHECK ((from_offering_id, from_lab_offering_id) IS DISTINCT FROM (to_offering_id, to_lab_offering_id))
 );
 
 CREATE INDEX idx_swap_pending ON swap_requests (status, from_offering_id, to_offering_id);
--- At most one pending request per student per offering they give up. A student holds one offering per
--- course, so this means one pending swap per course: two pending requests can never both execute.
+-- At most one pending request per student per unit they give up (from_offering_id says which unit, since a
+-- student holds one offering per course). So two pending requests never give up the same seat.
 -- Only pending rows count; executed, cancelled and expired requests don't block a new one.
 CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offering_id)
     WHERE status = 'pending';
