@@ -43,7 +43,9 @@ def committed_db():
         try:
             yield conn
             conn.rollback()
-            assert no_clashes(conn)  # whatever a test raced, no student may end up double-booked
+            # Whatever a test raced, no student may end up double-booked and no seat may be miscounted.
+            assert no_clashes(conn)
+            assert counts_match(conn)
         finally:
             del app.dependency_overrides[get_db]
             conn.rollback()
@@ -484,7 +486,7 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
         "SELECT id FROM registrations WHERE student_id = %s", (ravi,)
     ).fetchone()[0]
 
-    with get_connection() as blocker, ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool, get_connection() as blocker:
         blocker.execute(
             "SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (z,)
         )
@@ -667,3 +669,283 @@ def test_swaps_racing_registrations_that_clash_with_them(committed_db):
         assert swapped != (registered.status_code == 201)
     assert counts_match(db)
     assert no_clashes(db)
+
+
+# ---------- theory and lab, and trades across courses ----------
+
+
+def whole_units(db, repeaters=()):
+    """True if everyone in a two-part course holds a theory class with one of its own labs.
+
+    Only the students in `repeaters` may hold a single part.
+    """
+    units = db.execute(
+        """
+        SELECT r.student_id, count(*),
+               bool_or(o.theory_offering_id IN (
+                   SELECT offering_id FROM registrations WHERE student_id = r.student_id
+               ))
+        FROM courses AS lab
+        JOIN registrations AS r ON r.course_id IN (lab.id, lab.theory_course_id)
+        JOIN offerings AS o ON o.id = r.offering_id
+        WHERE lab.theory_course_id IS NOT NULL
+        GROUP BY r.student_id, lab.id
+        """
+    ).fetchall()
+    return all(
+        (parts == 2 and matching) or (parts == 1 and student in repeaters)
+        for student, parts, matching in units
+    )
+
+
+def add_theory_and_labs(db, capacity, lab_slots=("L39+L40",), lab_capacity=None):
+    """BCSE303 with one theory class (B1) and a lab in each slot; return (theory, lab, ...)."""
+    theory = add_slot_offering(db, "BCSE303L", "B1", capacity)
+    theory_course = db.execute(
+        "SELECT course_id FROM offerings WHERE id = %s", (theory,)
+    ).fetchone()[0]
+    lab_course = db.execute(
+        """
+        INSERT INTO courses (code, title, theory_course_id) VALUES ('BCSE303P', 'Lab', %s)
+        RETURNING id
+        """,
+        (theory_course,),
+    ).fetchone()[0]
+    labs = [
+        db.execute(
+            """
+            INSERT INTO offerings (course_id, faculty_name, slot_code, capacity,
+                                   theory_course_id, theory_offering_id)
+            VALUES (%s, 'Dr. Rao', %s, %s, %s, %s) RETURNING id
+            """,
+            (lab_course, slot, lab_capacity or capacity, theory_course, theory),
+        ).fetchone()[0]
+        for slot in lab_slots
+    ]
+    return theory, *labs
+
+
+def register_body(student_id, offering_id, lab=None, repeating=False):
+    return {
+        "student_id": student_id,
+        "offering_id": offering_id,
+        "lab_offering_id": lab,
+        "repeating": repeating,
+    }
+
+
+def register_units(students, theory, lab):
+    """Register everyone for the theory and lab; return their responses' bodies."""
+    setup = TestClient(app)
+    responses = [
+        setup.post("/registrations", json=register_body(s, theory, lab)) for s in students
+    ]
+    assert {r.status_code for r in responses} == {201}
+    return [r.json() for r in responses]
+
+
+def trade_body(student_id, from_id, to_id, to_lab=None):
+    key = f"{student_id}: {from_id} -> {to_id}, {to_lab}"
+    return {**swap_body(student_id, from_id, to_id, key), "to_lab_offering_id": to_lab}
+
+
+def held_offerings(db, student_id):
+    rows = db.execute("SELECT offering_id FROM registrations WHERE student_id = %s", (student_id,))
+    return {row[0] for row in rows}
+
+
+def test_opposite_cross_course_requests_never_miss_each_other(committed_db):
+    """10 students go (theory, lab) -> another course and 10 the reverse, all at once and all full."""
+    db = committed_db
+    theory, lab = add_theory_and_labs(db, capacity=10)
+    beng = add_slot_offering(db, "BENG102P", "C1", capacity=10)
+    students = add_students(db, 20)
+    db.commit()
+    in_theory, in_beng = students[:10], students[10:]
+    register_units(in_theory, theory, lab)
+    register_all(in_beng, beng)
+
+    responses = send_together(
+        [("POST", "/swap-requests", trade_body(s, theory, beng)) for s in in_theory]
+        + [("POST", "/swap-requests", trade_body(s, beng, theory, lab)) for s in in_beng]
+    )
+
+    assert Counter(r.status_code for r in responses) == {201: 20}
+    statuses = db.execute("SELECT status, count(*) FROM swap_requests GROUP BY status").fetchall()
+    assert statuses == [("executed", 20)]
+    assert all(held_offerings(db, s) == {beng} for s in in_theory)
+    assert all(held_offerings(db, s) == {theory, lab} for s in in_beng)
+    assert [seats_taken(db, o) for o in (theory, lab, beng)] == [10, 10, 10]
+
+
+def test_outsiders_cannot_take_a_seat_during_a_cross_course_trade(committed_db):
+    """Full classes; outsiders try for the pair, for either part as repeaters, and for the other course."""
+    db = committed_db
+    theory, lab = add_theory_and_labs(db, capacity=1)
+    beng = add_slot_offering(db, "BENG102P", "C1", capacity=1)
+    asha, ravi, *outsiders = add_students(db, 2 + 28)
+    db.commit()
+    register_units([asha], theory, lab)
+    register_all([ravi], beng)
+    pending = TestClient(app).post("/swap-requests", json=trade_body(asha, theory, beng))
+    assert pending.json()["status"] == "pending"
+    tries = [
+        lambda s: register_body(s, theory, lab),
+        lambda s: register_body(s, theory, repeating=True),
+        lambda s: register_body(s, lab, repeating=True),
+        lambda s: register_body(s, beng),
+    ]
+
+    swap, *outsider_responses = send_together(
+        [("POST", "/swap-requests", trade_body(ravi, beng, theory, lab))]
+        + [("POST", "/registrations", tries[n % 4](s)) for n, s in enumerate(outsiders)]
+    )
+
+    assert swap.status_code == 201
+    assert swap.json()["status"] == "executed"
+    assert Counter(r.status_code for r in outsider_responses) == {409: 28}
+    assert (held_offerings(db, asha), held_offerings(db, ravi)) == ({beng}, {theory, lab})
+    assert [seats_taken(db, o) for o in (theory, lab, beng)] == [1, 1, 1]
+    assert whole_units(db)
+
+
+@pytest.mark.parametrize("named", ["theory", "lab"])
+def test_drop_waiting_while_a_trade_moves_the_student_to_another_course(committed_db, named):
+    """Asha drops BCSE303 while a trade is moving her from it to BENG102.
+
+    Forced timing: a blocker holds the row of the BENG102 class, so the trade waits while it holds the
+    trade lock, and the drop waits for the trade lock. When the drop runs, the registration it names is
+    gone. It must get a 404 and leave Asha the class she has just traded for.
+    """
+    db = committed_db
+    theory, lab = add_theory_and_labs(db, capacity=1)
+    beng = add_slot_offering(db, "BENG102P", "C1", capacity=1)
+    asha, ravi = add_students(db, 2)
+    db.commit()
+    [registered] = register_units([asha], theory, lab)
+    register_all([ravi], beng)
+    registration = registered["id"] if named == "theory" else registered["lab"]["id"]
+    TestClient(app).post("/swap-requests", json=trade_body(asha, theory, beng))
+
+    with ThreadPoolExecutor(max_workers=2) as pool, get_connection() as blocker:
+        blocker.execute(
+            "SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (beng,)
+        )
+        client = TestClient(app, raise_server_exceptions=False)
+        swap = pool.submit(
+            client.post, "/swap-requests", json=trade_body(ravi, beng, theory, lab)
+        )
+        wait_until_blocked(db, 1)  # the trade has the trade lock, and waits for the class
+        drop = pool.submit(
+            TestClient(app, raise_server_exceptions=False).delete, f"/registrations/{registration}"
+        )
+        wait_until_blocked(db, 2)  # the drop waits for the trade lock
+        blocker.commit()
+
+        assert swap.result().json()["status"] == "executed"
+        assert drop.result().status_code == 404
+
+    assert (held_offerings(db, asha), held_offerings(db, ravi)) == ({beng}, {theory, lab})
+    assert [seats_taken(db, o) for o in (theory, lab, beng)] == [1, 1, 1]
+
+
+def test_dropping_theory_and_lab_at_once(committed_db):
+    """One drop names the theory registration, the other the lab. Each seat comes back once.
+
+    Forced timing: both drops find the whole unit and then queue up for the theory class's row.
+    """
+    db = committed_db
+    theory, lab = add_theory_and_labs(db, capacity=2)
+    asha, ravi = add_students(db, 2)
+    db.commit()
+    registered, _ = register_units([asha, ravi], theory, lab)
+
+    def drop(registration_id):
+        client = TestClient(app, raise_server_exceptions=False)
+        return client.delete(f"/registrations/{registration_id}").status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool, get_connection() as blocker:
+        blocker.execute(
+            "SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (theory,)
+        )
+        results = pool.map(drop, [registered["id"], registered["lab"]["id"]])
+        wait_until_blocked(db, 2)
+        blocker.commit()
+        assert sorted(results) == [204, 404]
+
+    assert [seats_taken(db, o) for o in (theory, lab)] == [1, 1]  # Ravi's
+    assert held_offerings(db, asha) == set()
+    assert held_offerings(db, ravi) == {theory, lab}
+
+
+def test_repeating_both_parts_at_once(committed_db):
+    """A student sends "repeat the theory" and "repeat the lab" together: only one may succeed.
+
+    Forced timing: each request takes its own seat, then both queue up for the student's row.
+    """
+    db = committed_db
+    theory, lab = add_theory_and_labs(db, capacity=1)
+    [asha] = add_students(db, 1)
+    db.commit()
+
+    def repeat(offering_id):
+        client = TestClient(app, raise_server_exceptions=False)
+        body = register_body(asha, offering_id, repeating=True)
+        return client.post("/registrations", json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool, get_connection() as blocker:
+        lock_student(blocker, asha)
+        results = pool.map(repeat, [theory, lab])
+        wait_until_blocked(db, 2)
+        blocker.commit()
+        assert sorted(results) == [201, 409]
+
+    assert len(held_offerings(db, asha)) == 1
+    assert seats_taken(db, theory) + seats_taken(db, lab) == 1
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_registers_drops_and_trades_mixed(committed_db, attempt):
+    """10 students each send a trade, a drop, a lab-group change or a register, and a repeater's
+    register, all 40 at once. Many must be refused; none may fail with a 500 or leave half a course.
+    """
+    db = committed_db
+    theory, lab_1, lab_2 = add_theory_and_labs(db, 5, ("L39+L40", "L41+L42"), lab_capacity=3)
+    beng = add_slot_offering(db, "BENG102P", "C1", capacity=5)
+    clashing = add_slot_offering(db, "PHY101", "L39+L40", capacity=10)  # overlaps lab_1 only
+    students = add_students(db, 10)
+    db.commit()
+    in_lab_1, in_lab_2, in_beng = students[:3], students[3:5], students[5:]
+    registered = register_units(in_lab_1, theory, lab_1) + register_units(in_lab_2, theory, lab_2)
+    register_all(in_beng, beng)
+    drops = [body["id"] if n % 2 else body["lab"]["id"] for n, body in enumerate(registered)]
+    drops += [
+        db.execute("SELECT id FROM registrations WHERE student_id = %s", (s,)).fetchone()[0]
+        for s in in_beng
+    ]
+    db.rollback()
+
+    requests = [("DELETE", f"/registrations/{registration}", None) for registration in drops]
+    for n, s in enumerate(in_lab_1 + in_lab_2):
+        other_lab = lab_2 if s in in_lab_1 else lab_1
+        to = (beng,) if n % 2 else (theory, other_lab)
+        requests.append(("POST", "/swap-requests", trade_body(s, theory, *to)))
+        requests.append(("POST", "/registrations", register_body(s, clashing)))
+    for n, s in enumerate(in_beng):
+        requests.append(
+            ("POST", "/swap-requests", trade_body(s, beng, theory, lab_1 if n % 2 else lab_2))
+        )
+        requests.append(("POST", "/registrations", register_body(s, theory, lab_1)))
+    repeats = [
+        ("POST", "/registrations", register_body(s, theory if n % 2 else lab_2, repeating=True))
+        for n, s in enumerate(students)
+    ]
+
+    responses = send_together(requests + repeats)
+
+    assert len(responses) == 40
+    assert {r.status_code for r in responses} <= {201, 204, 400, 404, 409}
+    repeaters = {r.json()["student_id"] for r in responses[30:] if r.status_code == 201}
+    assert counts_match(db)
+    assert no_clashes(db)
+    assert whole_units(db, repeaters)
