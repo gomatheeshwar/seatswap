@@ -1,79 +1,107 @@
-"""Find multi-party swaps: cycles in the graph of pending swap requests.
+"""Find multi-party swaps: circles in the graph of pending swap requests.
 
 Plain Python with no database, so it can be tested on its own and reused by any booking system.
 
-The graph: every offering is a node, and every pending request is an arrow (an "edge") from the
-offering the student holds to the one they want. A cycle such as X -> Y -> Z -> X is a swap that
-works: each student moves along their arrow, so every offering in the cycle loses one student and
-gains one, and no seat count changes. A two-way swap is just a cycle of length 2: X -> Y -> X.
+The graph: every unit is a node, and every pending request is an arrow (an "edge") from the unit the
+student holds to the one they want. A unit is what a student gives up or gains as one thing: a tuple of
+offering ids, such as (theory, lab) or a single (offering,). Two units are the same only if every part is,
+so a theory class with another of its labs is a different unit.
+
+A circle such as X -> Y -> Z -> X is a swap that works: each student moves along their arrow, so every
+unit in the circle loses one student and gains one, and no seat count changes. A two-way swap is just a
+circle of length 2: X -> Y -> X. A student may have several requests pending, but can only make one move
+at a time, so no student appears twice in a circle.
 """
 
 from collections import defaultdict, deque
 from dataclasses import dataclass
 
+Unit = tuple[int, ...]
+
 
 @dataclass(frozen=True)
 class SwapEdge:
-    """One pending request: "I hold from_offering, I want to_offering"."""
+    """One pending request: "I hold from_unit, I want to_unit"."""
 
     request_id: int
-    from_offering: int
-    to_offering: int
+    student_id: int
+    from_unit: Unit
+    to_unit: Unit
 
 
 def find_cycle(new: SwapEdge, pending: list[SwapEdge], max_length: int = 5) -> list[SwapEdge] | None:
-    """Return the shortest cycle that includes `new`, or None if there is none.
+    """Return the shortest circle that includes `new` and no student twice, or None if there is none.
 
-    The cycle is returned as [new, e2, ..., ek]: each edge's to_offering is the next edge's
-    from_offering, and ek.to_offering is new.from_offering. It has at most `max_length` edges.
+    The circle is returned as [new, e2, ..., ek]: each edge's to_unit is the next edge's from_unit,
+    and ek.to_unit is new.from_unit. It has at most `max_length` edges.
 
-    `pending` must be ordered oldest first. Among edges leaving the same offering, older ones are
-    tried first, so among equally short cycles the older requests win. `new` may appear in
-    `pending`; it is ignored there.
-
-    Assumes each student has at most one usable pending request per course (the caller expires
-    stale requests first), so a cycle never contains the same student twice.
+    `pending` must be ordered oldest first. Among edges leaving the same unit, older ones are tried
+    first, so among equally short circles the older requests win. `new` may appear in `pending`; it
+    is ignored there.
     """
-    if max_length < 2:
+    start, goal = new.to_unit, new.from_unit
+    leaving = _useful_edges(new.student_id, pending, max_length)
+    distance = _distances_to(goal, leaving)
+    if start not in distance:
         return None
 
-    leaving = defaultdict(list)  # offering -> edges leaving it, oldest first
-    for edge in pending:
-        if edge.request_id != new.request_id:
-            leaving[edge.from_offering].append(edge)
+    def search(unit: Unit, steps: int, path: list[SwapEdge], students: set[int]) -> bool:
+        """Extend path from unit to goal in exactly `steps` edges. On failure path is left as it was."""
+        if steps == 0:
+            return unit == goal
+        for edge in leaving[unit]:
+            if edge.student_id in students or distance.get(edge.to_unit, steps) > steps - 1:
+                continue  # already moving, or too far from the goal for the steps left
+            path.append(edge)
+            if search(edge.to_unit, steps - 1, path, students | {edge.student_id}):
+                return True
+            path.pop()
+        return False
 
-    # Breadth-first search from where `new` leads, looking for a way back to where it starts.
-    # Breadth-first explores every 1-step path, then every 2-step path, and so on, so the first
-    # time it reaches the goal, the path is as short as possible.
-    start, goal = new.to_offering, new.from_offering
-    came_by = {start: None}  # offering -> the edge we arrived by (also marks it as visited)
-    steps = {start: 0}  # offering -> number of edges from start
-    queue = deque([start])
-
-    while queue:
-        offering = queue.popleft()
-        if steps[offering] == max_length - 1:
-            continue  # one more edge would make the cycle longer than max_length
-        for edge in leaving[offering]:
-            nxt = edge.to_offering
-            if nxt in came_by:
-                continue  # already reached by a path at least as short
-            came_by[nxt] = edge
-            steps[nxt] = steps[offering] + 1
-            if nxt == goal:
-                return [new, *_path(came_by, start, goal)]
-            queue.append(nxt)
-
+    # Try every circle of the shortest possible length, then one longer, and so on, so the first one
+    # found is as short as possible. A plain breadth-first search isn't enough: it remembers one way to
+    # reach each unit, and that way may use a student who is needed again later.
+    for steps in range(distance[start], max_length):
+        path = [new]
+        if search(start, steps, path, {new.student_id}):
+            return path
     return None
 
 
-def _path(came_by: dict, start: int, goal: int) -> list[SwapEdge]:
-    """Walk the arrival edges back from goal to start, then return them in forward order."""
-    path = []
-    offering = goal
-    while offering != start:
-        edge = came_by[offering]
-        path.append(edge)
-        offering = edge.from_offering
-    path.reverse()
-    return path
+def _useful_edges(
+    new_student: int, pending: list[SwapEdge], max_length: int
+) -> dict[Unit, list[SwapEdge]]:
+    """The edges a circle could need, by the unit they leave, oldest first.
+
+    Edges between the same two units are interchangeable except for their student. The rest of a
+    circle uses fewer than max_length students, so among the oldest max_length students asking for
+    the same trade there is always one it doesn't use. Dropping the others keeps the search fast
+    when many students want the same thing.
+    """
+    leaving = defaultdict(list)
+    students_asking = defaultdict(set)  # (from_unit, to_unit) -> students whose edge is kept
+    for edge in pending:
+        asking = students_asking[edge.from_unit, edge.to_unit]
+        if edge.student_id == new_student or edge.student_id in asking or len(asking) == max_length:
+            continue
+        asking.add(edge.student_id)
+        leaving[edge.from_unit].append(edge)
+    return leaving
+
+
+def _distances_to(goal: Unit, leaving: dict[Unit, list[SwapEdge]]) -> dict[Unit, int]:
+    """How many edges each unit is from the goal at best, ignoring students (breadth-first, backwards)."""
+    arriving = defaultdict(set)  # unit -> units with an edge to it
+    for from_unit, edges in leaving.items():
+        for edge in edges:
+            arriving[edge.to_unit].add(from_unit)
+
+    distance = {goal: 0}
+    queue = deque([goal])
+    while queue:
+        unit = queue.popleft()
+        for earlier in arriving[unit]:
+            if earlier not in distance:
+                distance[earlier] = distance[unit] + 1
+                queue.append(earlier)
+    return distance
