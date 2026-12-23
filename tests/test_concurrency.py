@@ -466,10 +466,10 @@ def test_outsiders_cannot_take_a_seat_during_a_three_way_swap(committed_db):
 def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
     """Ravi drops his seat in y while a swap is moving him from y to z.
 
-    The timing is forced: a blocker holds z, so the swap takes x and y and then waits for z.
-    Ravi's drop arrives and waits for x, the first lock of the course. Then the blocker lets go:
-    the swap moves Ravi to z and commits, and only then does the drop run. The seat must come
-    back to z, where Ravi actually was, not to y.
+    The timing is forced: a blocker holds the row of z, so the swap, which already has the trade lock,
+    waits when it points Ravi's registration at z. Ravi's drop arrives and waits for the trade lock.
+    Then the blocker lets go: the swap moves Ravi to z and commits, and only then does the drop run.
+    The seat must come back to z, where Ravi actually was, not to y.
     """
     db = committed_db
     x, y, z = add_sections(db, capacity=1, count=3)
@@ -493,12 +493,12 @@ def test_drop_waiting_while_a_swap_moves_the_registration(committed_db):
             "/swap-requests",
             json=swap_body(meera, z, x, "meera"),
         )
-        wait_until_blocked(db, 1)  # the swap holds x and y, and waits for z
+        wait_until_blocked(db, 1)  # the swap has the trade lock, and waits for z
         drop = pool.submit(
             TestClient(app, raise_server_exceptions=False).delete,
             f"/registrations/{ravi_registration}",
         )
-        wait_until_blocked(db, 2)  # the drop waits for x
+        wait_until_blocked(db, 2)  # the drop waits for the trade lock
         blocker.commit()  # let the swap finish; the drop runs after it
 
         assert swap.result().json()["status"] == "executed"
@@ -552,7 +552,7 @@ def add_slot_offering(db, code, slot_code, capacity=1, faculty_name="Dr. Rao"):
 
 @pytest.mark.parametrize("attempt", range(3))
 def test_one_student_registers_ten_clashing_courses_at_once(committed_db, attempt):
-    """Ten different courses, so no seat or course lock is shared: only the timetable can refuse."""
+    """Ten different courses, so no seat lock is shared: only the timetable can refuse."""
     db = committed_db
     slots = ["A1", "L1+L2"] * 5  # both cover Mon 08:00
     offerings = [add_slot_offering(db, f"C{n}", slot) for n, slot in enumerate(slots)]
@@ -605,8 +605,8 @@ def test_registers_of_one_student_queue_up(committed_db):
 
 
 def test_swap_locks_its_students_lowest_id_first(committed_db):
-    """Two swaps in different courses can share students. If both lock them in the same order,
-    neither can hold a student the other needs while waiting for one it holds.
+    """If everyone who locks several students takes them in the same order, nobody can hold a student
+    another needs while waiting for one they hold.
 
     Here a blocker holds the lower id, and the swap is closed by the higher one, so a swap that
     locked students in cycle order would already be holding the higher id while it waits.

@@ -7,9 +7,18 @@ meetings, or changes `seats_taken`. Every change keeps each offering's `seats_ta
 knows nothing about HTTP or swap requests, so any booking system could use it. Its operations are `place`,
 `remove` and `rotate`; it raises `LedgerError` subclasses for refusals a user can cause.
 
-**Rotation**: a set of moves `(student, from_offering, to_offering)` carried out at once by `ledger.rotate`. It
-must be *balanced*: each offering is given up exactly as often as it is taken, so no offering's `seats_taken`
+**Unit**: the offerings a student takes, gives up or trades as one thing, written as a tuple of offering ids:
+`(theory, lab)`, or `(offering,)` for a one-part course or a repeater. Two units are the same only if every part is.
+The ledger does all of a unit or none of it, and doesn't know what theory and lab are.
+
+**Rotation**: a set of moves `(student, from_unit, to_unit)` carried out at once by `ledger.rotate`. It must be
+*balanced*: each single offering is given up exactly as often as it is taken, so no offering's `seats_taken`
 changes and no seat is ever free for an outsider. Every swap cycle is a balanced rotation.
+
+**Trade lock** (`ledger.lock_trades`): the one lock of the whole system that keeps trades apart. Creating or
+cancelling a trade request takes it *exclusive* (one at a time); a drop takes it *shared* (drops run side by side, but
+never during a trade); registering doesn't take it. It is a PostgreSQL advisory lock, held until the transaction ends,
+and it always comes first: trade lock, offerings, students, registrations.
 
 **Meeting**: one weekly class time, stored as a half-open range of minutes since Monday 00:00 (Mon 08:00-08:50 is
 `[480, 530)`). A slot has its meetings in `slot_meetings` (A1 meets twice a week); a registration copies its

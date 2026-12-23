@@ -264,7 +264,7 @@ def remove_registration_directly(db, student_id):
     registration_id = db.execute(
         "SELECT id FROM registrations WHERE student_id = %s", (student_id,)
     ).fetchone()[0]
-    ledger.remove(db, registration_id)
+    ledger.remove(db, [registration_id])
 
 
 @pytest.fixture
@@ -551,7 +551,7 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
 
     def find_cycle_then_register(*args, **kwargs):
         cycle = real_find_cycle(*args, **kwargs)
-        ledger.place(db, asha, lab)
+        ledger.place(db, asha, (lab,))
         return cycle
 
     with monkeypatch.context() as patch:
@@ -579,7 +579,7 @@ def test_new_request_that_clashes_before_the_search_is_expired(
     real_usable_requests = main.usable_requests
 
     def register_then_usable_requests(conn, course_id):
-        ledger.place(db, asha, lab)
+        ledger.place(db, asha, (lab,))
         return real_usable_requests(conn, course_id)
 
     monkeypatch.setattr(main, "usable_requests", register_then_usable_requests)
