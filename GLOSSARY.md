@@ -11,6 +11,12 @@ knows nothing about HTTP or swap requests, so any booking system could use it. I
 `(theory, lab)`, or `(offering,)` for a one-part course or a repeater. Two units are the same only if every part is.
 The ledger does all of a unit or none of it, and doesn't know what theory and lab are.
 
+**Repeater**: a student who passed one part of a theory+lab course and failed the other. They hold only the failed part,
+and trade it only with another repeater of that part. SeatSwap trusts the caller's `repeating: true`.
+
+**Circle** (or cycle): pending requests where each student's wanted unit is the one the next student gives up, back to the
+first. At most 5 students, each at most once.
+
 **Rotation**: a set of moves `(student, from_unit, to_unit)` carried out at once by `ledger.rotate`. It must be
 *balanced*: each single offering is given up exactly as often as it is taken, so no offering's `seats_taken`
 changes and no seat is ever free for an outsider. Every swap cycle is a balanced rotation.
