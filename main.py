@@ -355,7 +355,7 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
     },
 )
 def create_registration(registration: RegistrationCreate, conn: DbConn) -> Registration:
-    placed = ledger.place(conn, registration.student_id, registration.offering_id)
+    [placed] = ledger.place(conn, registration.student_id, (registration.offering_id,))
     return Registration(
         id=placed.registration_id, course_id=placed.course_id, **registration.model_dump()
     )
@@ -372,9 +372,11 @@ def create_registration(registration: RegistrationCreate, conn: DbConn) -> Regis
     },
 )
 def drop_registration(registration_id: int, conn: DbConn) -> None:
-    removed = ledger.remove(conn, registration_id)
-    # The student's requests to give up this offering can never run now. remove() holds the
-    # course locks until this transaction commits, so no swap can be using them meanwhile.
+    # Shared with other drops, but no trade can run until this transaction commits: so the
+    # registration can't move, and none of the student's requests can be in use.
+    ledger.lock_trades(conn, shared=True)
+    [removed] = ledger.remove(conn, [registration_id])
+    # The student's requests to give up this offering can never run now.
     conn.execute(
         """
         UPDATE swap_requests SET status = 'cancelled', updated_at = now()
@@ -444,7 +446,7 @@ def create_swap_request(
 ) -> SwapRequest:
     # One transaction: if anything below fails, no request is saved and no registration moves.
     with conn.transaction():
-        ledger.lock_course(conn, swap.from_offering_id)
+        ledger.lock_trades(conn)
 
         # Check the key before validating. A retry must get the original answer back, even if
         # the swap has executed since and the student no longer holds from_offering.
@@ -576,7 +578,7 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> No
 
     Every student in the cycle moves along their request, all in the caller's transaction:
     either everyone moves or, if anything fails, nobody does. The requests' status says what
-    happened. The caller must hold the locks on every offering of the course.
+    happened. The caller must hold the trade lock.
     """
     rows = usable_requests(conn, course_id)
     pending = [
@@ -595,10 +597,10 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> No
     try:
         ledger.rotate(
             conn,
-            [(edge.student_id, edge.from_unit[0], edge.to_unit[0]) for edge in cycle],
+            [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle],
         )
     except ledger.Clash:
-        # The course locks don't stop a student registering in another course, so one of them took a
+        # The trade lock doesn't stop a student registering for a course, so one of them took a
         # clashing class after usable_requests looked. Nobody moved. The new request waits as
         # pending, and the next search expires the one that clashes.
         return
@@ -612,7 +614,7 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> No
         (request_ids,),
     ).rowcount
     if marked != len(cycle):
-        raise RuntimeError("a swap request changed while its offerings were locked")
+        raise RuntimeError("a swap request changed while the trade lock was held")
 
 
 @app.get(
@@ -649,16 +651,14 @@ def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
     },
 )
 def cancel_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
+    # Before reading the request: while we hold the lock, no circle can be using it.
+    ledger.lock_trades(conn)
     found = swap_request_by_id(conn, swap_request_id)
     if found is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Swap request does not exist",
         )
-
-    ledger.lock_course(conn, found.from_offering_id)
-    # Read it again now that we hold the locks: a cycle may have executed it while we waited.
-    found = swap_request_by_id(conn, swap_request_id)
     if found.status == "cancelled":
         return found  # a retried cancel gets the same answer
     if found.status != "pending":
