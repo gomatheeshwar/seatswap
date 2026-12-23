@@ -54,6 +54,29 @@ def chosen_unit(
     return (offering_id, lab_offering_id)
 
 
+def wanted_unit(
+    conn: psycopg.Connection, held: Unit, offering_id: int, lab_offering_id: int | None
+) -> Unit:
+    """The unit asked for by a student who gives up `held`, or UnitError if they can't trade for it."""
+    if not is_repeater_unit(conn, held):
+        return chosen_unit(conn, offering_id, lab_offering_id, repeating=False)
+
+    # Only another repeater of the same part can take this seat: a full student who took it would leave
+    # a lab seat free. So no other trade could ever complete.
+    same_part = conn.execute(
+        """
+        SELECT held.course_id = wanted.course_id FROM offerings AS held, offerings AS wanted
+        WHERE held.id = %s AND wanted.id = %s
+        """,
+        (held[0], offering_id),
+    ).fetchone()
+    if same_part is None:
+        raise ledger.UnknownOffering("Offering does not exist")
+    if lab_offering_id is not None or not same_part[0]:
+        raise UnitError("A repeating student can only trade for the same part of the same course")
+    return (offering_id,)
+
+
 def held_unit(conn: psycopg.Connection, student_id: int, offering_id: int) -> Unit | None:
     """The whole unit, theory first, that the student holds this offering in. None if they don't hold it."""
     # One query, so a drop at the same moment can't make it see half a unit.

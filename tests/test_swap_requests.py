@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import psycopg
 import pytest
 
@@ -5,20 +7,24 @@ import ledger
 import main
 
 
-def add_offering(db, course_id, faculty_name, capacity=60, slot_code="A1"):
+def add_offering(db, course_id, faculty_name, capacity=60, slot_code="A1", theory=None):
+    """`theory` is the theory class, if this offering is a lab."""
     return db.execute(
         """
-        INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO offerings
+            (course_id, faculty_name, slot_code, capacity, theory_offering_id, theory_course_id)
+        VALUES (%s, %s, %s, %s, %s, (SELECT course_id FROM offerings WHERE id = %s))
         RETURNING id
         """,
-        (course_id, faculty_name, slot_code, capacity),
+        (course_id, faculty_name, slot_code, capacity, theory, theory),
     ).fetchone()[0]
 
 
-def add_course(db, code):
+def add_course(db, code, theory_course=None):
+    """`theory_course` is the theory course, if this course is its lab."""
     return db.execute(
-        "INSERT INTO courses (code, title) VALUES (%s, %s) RETURNING id", (code, code)
+        "INSERT INTO courses (code, title, theory_course_id) VALUES (%s, %s, %s) RETURNING id",
+        (code, code, theory_course),
     ).fetchone()[0]
 
 
@@ -60,19 +66,24 @@ def test_finished_request_does_not_block_a_new_one(db, student_id, course_id, fi
 # ---------- POST /swap-requests and GET /swap-requests/{id} ----------
 
 
-def register(client, student_id, offering_id):
-    response = client.post(
-        "/registrations", json={"student_id": student_id, "offering_id": offering_id}
-    )
+def register(client, student_id, offering_id, lab=None, repeating=False):
+    body = {
+        "student_id": student_id,
+        "offering_id": offering_id,
+        "lab_offering_id": lab,
+        "repeating": repeating,
+    }
+    response = client.post("/registrations", json=body)
     assert response.status_code == 201
     return response.json()["id"]
 
 
-def swap_body(student_id, from_id, to_id, key="key-1"):
+def swap_body(student_id, from_id, to_id, key="key-1", to_lab=None):
     return {
         "student_id": student_id,
         "from_offering_id": from_id,
         "to_offering_id": to_id,
+        "to_lab_offering_id": to_lab,
         "idempotency_key": key,
     }
 
@@ -97,7 +108,12 @@ def test_create_swap_request_is_pending(client, db, student_id, x_and_y):
 
     assert response.status_code == 201
     body = response.json()
-    assert body == {**swap_body(student_id, x, y), "id": body["id"], "status": "pending"}
+    assert body == {
+        **swap_body(student_id, x, y),
+        "from_lab_offering_id": None,
+        "id": body["id"],
+        "status": "pending",
+    }
     row = db.execute(
         "SELECT student_id, from_offering_id, to_offering_id, status FROM swap_requests"
     ).fetchall()
@@ -189,7 +205,7 @@ def test_unknown_to_offering_is_rejected(client, db, student_id, x_and_y):
     assert request_count(db) == 0
 
 
-def test_to_offering_in_other_course_is_rejected(client, db, student_id, x_and_y):
+def test_to_offering_in_other_course_is_accepted(client, db, student_id, x_and_y):
     x, _ = x_and_y
     other_course = db.execute(
         "INSERT INTO courses (code, title) VALUES ('MATH201', 'Calculus') RETURNING id"
@@ -198,8 +214,9 @@ def test_to_offering_in_other_course_is_rejected(client, db, student_id, x_and_y
 
     response = client.post("/swap-requests", json=swap_body(student_id, x, other))
 
-    assert response.status_code == 400
-    assert request_count(db) == 0
+    assert response.status_code == 201
+    assert response.json()["status"] == "pending"
+    assert request_count(db) == 1
 
 
 def test_same_from_and_to_is_rejected(client, db, student_id, x_and_y):
@@ -578,9 +595,9 @@ def test_new_request_that_clashes_before_the_search_is_expired(
     ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r")).json()
     real_usable_requests = main.usable_requests
 
-    def register_then_usable_requests(conn, course_id):
+    def register_then_usable_requests(conn):
         ledger.place(db, asha, (lab,))
-        return real_usable_requests(conn, course_id)
+        return real_usable_requests(conn)
 
     monkeypatch.setattr(main, "usable_requests", register_then_usable_requests)
 
@@ -671,3 +688,383 @@ def test_drop_cancels_pending_requests_from_that_offering(client, db, full_pair)
     assert client.delete(f"/registrations/{registration_id}").status_code == 204
 
     assert status_of(client, created["id"]) == "cancelled"
+
+
+# ---------- trades across courses ----------
+
+
+def ask(client, student_id, from_id, to_id, to_lab=None):
+    """Ask for a trade with a key of its own, and return the response."""
+    key = f"{student_id}: {from_id} -> {to_id}, {to_lab}"
+    return client.post("/swap-requests", json=swap_body(student_id, from_id, to_id, key, to_lab))
+
+
+def asked(client, *args, **kwargs):
+    """The same, for a request that must be accepted: return its body."""
+    response = ask(client, *args, **kwargs)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def refused(response, status, detail):
+    assert (response.status_code, response.json()) == (status, {"detail": detail})
+
+
+def add_class(db, code, slot_code="A1", capacity=1, faculty_name="Dr. Rao"):
+    """A class of a one-part course, creating the course if needed."""
+    found = db.execute("SELECT id FROM courses WHERE code = %s", (code,)).fetchone()
+    course = found[0] if found else add_course(db, code)
+    return add_offering(db, course, faculty_name, capacity, slot_code)
+
+
+def holders(client, db, *offerings):
+    """One new student in each offering."""
+    students = [add_student(db, f"HOLDS{o}") for o in offerings]
+    for student, offering in zip(students, offerings):
+        register(client, student, offering)
+    return students
+
+
+@pytest.mark.parametrize("other_slot", ["A1", "C1"], ids=["same slot", "other slot"])
+def test_trade_for_another_subject(client, db, other_slot):
+    x, m = add_class(db, "CSE101", "A1"), add_class(db, "MAT101", other_slot)
+    asha, ravi = holders(client, db, x, m)
+    first = asked(client, asha, x, m)
+    assert first["status"] == "pending"
+
+    second = asked(client, ravi, m, x)
+
+    assert second["status"] == "executed"
+    assert status_of(client, first["id"]) == "executed"
+    assert (held_offerings(db, asha), held_offerings(db, ravi)) == ({m}, {x})
+    assert (seats(db, x), seats(db, m)) == (1, 1)
+
+
+def test_circle_mixing_trade_kinds(client, db):
+    x = add_class(db, "CSE101", "A1", faculty_name="Dr. X")
+    y = add_class(db, "CSE101", "B1", faculty_name="Dr. Y")
+    m = add_class(db, "MAT101", "B1")
+    asha, ravi, meera = holders(client, db, x, y, m)
+
+    requests = [
+        asked(client, asha, x, y),  # another faculty and slot of the same course
+        asked(client, ravi, y, m),  # another subject in the same slot
+        asked(client, meera, m, x),  # another subject and slot
+    ]
+
+    assert [status_of(client, r["id"]) for r in requests] == ["executed"] * 3
+    assert [held_offerings(db, s) for s in (asha, ravi, meera)] == [{y}, {m}, {x}]
+    assert [seats(db, o) for o in (x, y, m)] == [1, 1, 1]
+
+
+@pytest.fixture
+def bcse303(client, db):
+    """BCSE303 with a lab. Dr. P's theory class (2 seats) has labs p and s (1 seat each).
+
+    All full: Asha holds (theory, lab_p) and Ravi holds (theory, lab_s).
+    """
+    theory_course = add_course(db, "BCSE303L")
+    lab_course = add_course(db, "BCSE303P", theory_course)
+    theory = add_offering(db, theory_course, "Dr. P", 2, "B1")
+    lab_p = add_offering(db, lab_course, "Dr. P", 1, "L39+L40", theory)
+    lab_s = add_offering(db, lab_course, "Dr. S", 1, "L41+L42", theory)
+    asha, ravi = add_student(db, "ASHA"), add_student(db, "RAVI")
+    register(client, asha, theory, lab_p)
+    register(client, ravi, theory, lab_s)
+    return SimpleNamespace(
+        theory_course=theory_course,
+        lab_course=lab_course,
+        theory=theory,
+        lab_p=lab_p,
+        lab_s=lab_s,
+        asha=asha,
+        ravi=ravi,
+    )
+
+
+def test_theory_and_lab_move_together(client, db, bcse303):
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    [meera] = holders(client, db, beng)
+    first = asked(client, c.asha, c.theory, beng)
+    assert (first["from_offering_id"], first["from_lab_offering_id"]) == (c.theory, c.lab_p)
+    assert (first["to_offering_id"], first["to_lab_offering_id"]) == (beng, None)
+
+    second = asked(client, meera, beng, c.theory, c.lab_p)
+
+    assert (second["status"], second["to_lab_offering_id"]) == ("executed", c.lab_p)
+    assert status_of(client, first["id"]) == "executed"
+    assert held_offerings(db, c.asha) == {beng}
+    assert held_offerings(db, meera) == {c.theory, c.lab_p}
+    assert [seats(db, o) for o in (c.theory, c.lab_p, c.lab_s, beng)] == [2, 1, 1, 1]
+
+
+def test_wanting_the_theory_with_another_lab_does_not_match(client, db, bcse303):
+    """Asha gives up lab p, so a request for lab s can't use her seat."""
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    [meera] = holders(client, db, beng)
+    first = asked(client, c.asha, c.theory, beng)
+
+    second = asked(client, meera, beng, c.theory, c.lab_s)
+
+    assert (status_of(client, first["id"]), second["status"]) == ("pending", "pending")
+
+
+def test_lab_group_change(client, db, bcse303):
+    c = bcse303
+    first = asked(client, c.asha, c.theory, c.theory, c.lab_s)
+    assert first["status"] == "pending"
+
+    second = asked(client, c.ravi, c.theory, c.theory, c.lab_p)
+
+    assert second["status"] == "executed"
+    assert status_of(client, first["id"]) == "executed"
+    assert held_offerings(db, c.asha) == {c.theory, c.lab_s}
+    assert held_offerings(db, c.ravi) == {c.theory, c.lab_p}
+    assert [seats(db, o) for o in (c.theory, c.lab_p, c.lab_s)] == [2, 1, 1]
+
+
+def test_wanted_theory_needs_a_lab(client, db, student_id, bcse303):
+    beng = add_class(db, "BENG102P", "C1")
+    register(client, student_id, beng)
+
+    refused(
+        ask(client, student_id, beng, bcse303.theory), 400, "Choose a lab for this theory class"
+    )
+    assert request_count(db) == 0
+
+
+def test_from_offering_is_the_lab(client, db, bcse303):
+    beng = add_class(db, "BENG102P", "C1")
+
+    refused(
+        ask(client, bcse303.asha, bcse303.lab_p, beng),
+        400,
+        "Use the theory class as from_offering",
+    )
+
+
+def test_wanting_the_unit_already_held(client, bcse303):
+    c = bcse303
+    refused(
+        ask(client, c.asha, c.theory, c.theory, c.lab_p),
+        400,
+        "Student already holds what they want",
+    )
+
+
+def test_wanting_a_course_already_held(client, db, student_id):
+    x, m = add_class(db, "CSE101", "A1"), add_class(db, "MAT101", "B1")
+    m2 = add_class(db, "MAT101", "C1", faculty_name="Dr. Iyer")
+    register(client, student_id, x)
+    register(client, student_id, m)
+
+    refused(ask(client, student_id, x, m2), 409, "Student already holds the wanted course")
+    assert request_count(db) == 0
+
+
+def test_repeater_of_a_part_cannot_trade_into_the_whole_course(client, db, student_id, bcse303):
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    db.execute("UPDATE offerings SET capacity = 2 WHERE id = %s", (c.lab_s,))
+    register(client, student_id, c.lab_s, repeating=True)
+    register(client, student_id, beng)
+
+    refused(
+        ask(client, student_id, beng, c.theory, c.lab_p),
+        409,
+        "Student already holds the wanted course",
+    )
+
+
+def test_gained_lab_clashes(client, db, student_id, bcse303):
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    over_lab_p = add_class(db, "PHY101", "L39+L40")
+    register(client, student_id, beng)
+    register(client, student_id, over_lab_p)
+
+    refused(
+        ask(client, student_id, beng, c.theory, c.lab_p),
+        409,
+        "to_offering clashes with the student's timetable",
+    )
+    assert asked(client, student_id, beng, c.theory, c.lab_s)["status"] == "pending"
+
+
+def test_repeaters_trade_the_same_part(client, db, bcse303):
+    c = bcse303
+    p = add_offering(db, c.theory_course, "Dr. Q", 1, "C1")
+    q = add_offering(db, c.theory_course, "Dr. R", 1, "D1")
+    meera, kiran = add_student(db, "MEERA"), add_student(db, "KIRAN")
+    register(client, meera, p, repeating=True)
+    register(client, kiran, q, repeating=True)
+
+    asked(client, meera, p, q)
+    second = asked(client, kiran, q, p)
+
+    assert second["status"] == "executed"
+    assert (held_offerings(db, meera), held_offerings(db, kiran)) == ({q}, {p})
+
+
+@pytest.mark.parametrize("wants", ["other course", "lab", "theory with a lab"])
+def test_repeater_wants_anything_else(client, db, student_id, bcse303, wants):
+    c = bcse303
+    held = add_offering(db, c.theory_course, "Dr. Q", 1, "C1")
+    register(client, student_id, held, repeating=True)
+    to = {
+        "other course": (add_class(db, "BENG102P", "D1"),),
+        "lab": (c.lab_p,),
+        "theory with a lab": (c.theory, c.lab_p),
+    }[wants]
+
+    refused(
+        ask(client, student_id, held, *to),
+        400,
+        "A repeating student can only trade for the same part of the same course",
+    )
+
+
+def test_registering_the_wanted_course_expires_the_request(client, db):
+    x = add_class(db, "CSE101", "A1", capacity=2)
+    m = add_class(db, "MAT101", "B1")
+    m2 = add_class(db, "MAT101", "C1", faculty_name="Dr. Iyer")
+    asha, ravi = holders(client, db, x, m)
+    meera = add_student(db, "MEERA")
+    register(client, meera, x)
+    asha_request, meera_request = asked(client, asha, x, m), asked(client, meera, x, m)
+    register(client, asha, m2)
+
+    assert asked(client, ravi, m, x)["status"] == "executed"
+
+    assert status_of(client, asha_request["id"]) == "expired"
+    assert status_of(client, meera_request["id"]) == "executed"
+    assert held_offerings(db, asha) == {x, m2}
+
+
+def test_two_pending_trades_for_the_same_course(client, db):
+    a, b = add_class(db, "CSE101", "A1"), add_class(db, "PHY101", "B1")
+    m1 = add_class(db, "MAT101", "C1", faculty_name="Dr. M")
+    m2 = add_class(db, "MAT101", "D1", faculty_name="Dr. N")
+    asha, ravi, kiran = holders(client, db, a, m1, m2)
+    register(client, asha, b)
+    first, second = asked(client, asha, a, m1), asked(client, asha, b, m2)
+
+    assert asked(client, ravi, m1, a)["status"] == "executed"
+    # Asha is in MAT101 now, so her other request can't run, though Kiran asks for its opposite.
+    assert asked(client, kiran, m2, b)["status"] == "pending"
+
+    assert status_of(client, first["id"]) == "executed"
+    assert status_of(client, second["id"]) == "expired"
+    assert held_offerings(db, asha) == {m1, b}
+
+
+def test_two_pending_trades_never_in_one_circle(client, db):
+    a, b = add_class(db, "CSE101", "A1"), add_class(db, "PHY101", "B1")
+    c, d = add_class(db, "MAT101", "C1"), add_class(db, "ENG101", "D1")
+    asha, ravi, meera = holders(client, db, a, c, d)
+    register(client, asha, b)
+
+    # a -> c -> b -> d -> a would be a circle, but it needs Asha twice.
+    requests = [
+        asked(client, asha, a, c),
+        asked(client, ravi, c, b),
+        asked(client, asha, b, d),
+        asked(client, meera, d, a),
+    ]
+
+    assert [status_of(client, r["id"]) for r in requests] == ["pending"] * 4
+    assert held_offerings(db, asha) == {a, b}
+
+
+def test_retry_after_moving_to_another_course(client, db, bcse303):
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    [meera] = holders(client, db, beng)
+    first = asked(client, c.asha, c.theory, beng)
+    second = asked(client, meera, beng, c.theory, c.lab_p)
+
+    for args, original in (
+        ((c.asha, c.theory, beng), first),
+        ((meera, beng, c.theory, c.lab_p), second),
+    ):
+        retry = ask(client, *args)
+        assert retry.status_code == 200
+        assert retry.json() == {**original, "status": "executed"}
+
+
+def test_same_key_with_another_lab_is_rejected(client, db, student_id, bcse303):
+    c = bcse303
+    beng = add_class(db, "BENG102P", "C1")
+    register(client, student_id, beng)
+    for lab, expected in ((c.lab_p, 201), (c.lab_s, 409)):
+        body = swap_body(student_id, beng, c.theory, "one-key", lab)
+        assert client.post("/swap-requests", json=body).status_code == expected
+
+
+@pytest.mark.parametrize("dropped", ["theory", "lab_p"])
+def test_drop_of_either_part_cancels_the_trade(client, db, bcse303, dropped):
+    c = bcse303
+    request = asked(client, c.asha, c.theory, add_class(db, "BENG102P", "C1"))
+    registration = db.execute(
+        "SELECT id FROM registrations WHERE student_id = %s AND offering_id = %s",
+        (c.asha, getattr(c, dropped)),
+    ).fetchone()[0]
+
+    assert client.delete(f"/registrations/{registration}").status_code == 204
+
+    assert status_of(client, request["id"]) == "cancelled"
+
+
+def test_taking_the_wanted_course_just_before_the_moves_leaves_the_request_pending(
+    client, db, monkeypatch
+):
+    """Like the clash version: Asha registers for MAT101 after the search has picked her request."""
+    x, m = add_class(db, "CSE101", "A1"), add_class(db, "MAT101", "B1")
+    m2 = add_class(db, "MAT101", "C1", faculty_name="Dr. Iyer")
+    asha, ravi = holders(client, db, x, m)
+    asha_request = asked(client, asha, x, m)
+    real_find_cycle = main.find_cycle
+
+    def find_cycle_then_register(*args, **kwargs):
+        cycle = real_find_cycle(*args, **kwargs)
+        ledger.place(db, asha, (m2,))
+        return cycle
+
+    monkeypatch.setattr(main, "find_cycle", find_cycle_then_register)
+    response = asked(client, ravi, m, x)
+
+    assert response["status"] == "pending"
+    assert status_of(client, asha_request["id"]) == "pending"
+    assert (held_offerings(db, asha), held_offerings(db, ravi)) == ({x, m2}, {m})
+
+
+def test_request_is_expired_if_the_unit_held_is_no_longer_the_same(client, db, bcse303):
+    """A repeater's request gives up one part. If they somehow hold both, running it would leave half."""
+    c = bcse303
+    p = add_offering(db, c.theory_course, "Dr. Q", 1, "C1")
+    q = add_offering(db, c.theory_course, "Dr. R", 1, "D1")
+    lab = add_offering(db, c.lab_course, "Dr. Q", 1, "L43+L44", p)
+    meera, kiran = add_student(db, "MEERA"), add_student(db, "KIRAN")
+    register(client, meera, p, repeating=True)
+    register(client, kiran, q, repeating=True)
+    request = asked(client, meera, p, q)
+    ledger.place(db, meera, (lab,))  # the API refuses this; the ledger alone doesn't know the rule
+
+    assert asked(client, kiran, q, p)["status"] == "pending"
+
+    assert status_of(client, request["id"]) == "expired"
+
+
+def test_database_refuses_a_request_for_the_unit_given_up(db, bcse303):
+    c = bcse303
+    with pytest.raises(psycopg.errors.CheckViolation), db.transaction():
+        db.execute(
+            """
+            INSERT INTO swap_requests (student_id, from_offering_id, from_lab_offering_id,
+                                       to_offering_id, to_lab_offering_id, idempotency_key)
+            VALUES (%s, %s, %s, %s, %s, 'same')
+            """,
+            (c.asha, c.theory, c.lab_p, c.theory, c.lab_p),
+        )
