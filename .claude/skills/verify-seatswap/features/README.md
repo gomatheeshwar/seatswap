@@ -57,5 +57,7 @@ Keep implementation details out. Name only routes, request fields, required stat
   seat back.
 - [Swap requests](./swaps.md): pending requests, two-way and three-way swaps between full offerings, idempotent retries,
   validation.
+- [Theory and lab, and trades across courses](./units-and-trades.md): register and drop theory with its lab, repeaters, and
+  trade both parts for another course.
 - [Cancel a swap request](./cancel.md): cancel, repeat cancel, can't cancel an executed request, drop cancels pending
   requests.

@@ -61,5 +61,5 @@ Preconditions:
 - `course_id` is not a request field: the server derives it from the offering. Sending it returns `422`.
 - A refused register can briefly take a seat inside its transaction; the proof that it gave it back is `seats_taken`
   afterwards, not the refusal alone.
-- Registration ids survive swaps: a swap moves the registration to a new offering without changing its id, so drop by id
-  still works after a swap.
+- Registration ids survive swaps within a course: drop by id still works after one. A trade into another course makes a new
+  registration with a new id, and the old id gives `404`.

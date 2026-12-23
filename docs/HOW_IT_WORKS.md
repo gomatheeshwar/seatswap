@@ -1,8 +1,8 @@
 # How SeatSwap Works
 
-This guide explains the SeatSwap code as it stands at the end of Week 2: register and drop, concurrency tests,
-and atomic two-way swaps. Read it with the code open beside it.
-Line references like `main.py:212` point to the exact place being described.
+This guide explains the SeatSwap code as it stands after cross-course trades (2026-12-23): register and drop, theory and
+lab together, timetable clashes, and trades between up to five students in any courses. Read it with the code open
+beside it; functions are named so you can search for them.
 
 **How to use this guide:** read one section, then go and look at the code it describes. If any sentence doesn't
 make sense, write your question down: that's the part we'll go over together. Section 9 has things to try
@@ -16,7 +16,7 @@ yourself, and section 11 lists the questions you should be able to answer in an 
 4. [Connecting to the database: `db.py`](#4-connecting-to-the-database-dbpy)
 5. [The API: `main.py`](#5-the-api-mainpy)
 6. [Transactions, savepoints, and locks](#6-transactions-savepoints-and-locks)
-7. [Two-way swaps](#7-two-way-swaps)
+7. [Trades: units, circles and the trade lock](#7-trades-units-circles-and-the-trade-lock)
 8. [The tests](#8-the-tests)
 9. [Try it yourself](#9-try-it-yourself)
 10. [Known gaps (honest list)](#10-known-gaps-honest-list)
@@ -32,9 +32,8 @@ the other one. Between those steps your old seat is free, and a third student ca
 and one of you has no seat.
 
 SeatSwap's goal is to make the swap **atomic**: the whole exchange happens, or none of it does, and no outsider can
-take a seat in the middle. Week 1 built the foundation: students, courses, offerings (sections), and
-register/drop done safely. Week 2 added concurrency tests and atomic two-way swaps (section 7). Multi-party swaps
-come in Week 3.
+take a seat in the middle. Up to five students can trade in one circle, in any courses, and theory and lab move
+together (section 7).
 
 ### The pieces
 
@@ -135,6 +134,7 @@ erDiagram
         bigint id PK
         text code UK
         text title
+        bigint theory_course_id FK "only on a lab course"
     }
     offerings {
         bigint id PK
@@ -143,6 +143,8 @@ erDiagram
         text slot_code
         int capacity
         int seats_taken
+        bigint theory_course_id FK "only on a lab"
+        bigint theory_offering_id FK "only on a lab"
     }
     registrations {
         bigint id PK
@@ -155,7 +157,9 @@ erDiagram
         bigint id PK
         bigint student_id FK
         bigint from_offering_id FK
+        bigint from_lab_offering_id FK "or null"
         bigint to_offering_id FK
+        bigint to_lab_offering_id FK "or null"
         swap_status status
         text idempotency_key UK
         timestamptz created_at
@@ -174,6 +178,8 @@ erDiagram
   student records.
 
 **`courses`**: one row per course, such as CS101. `code` is unique for the same reason.
+* `theory_course_id` is set only on a lab course, and names its theory course (BCSE303P → BCSE303L). It is unique, so
+  a theory course has at most one lab course.
 
 **`offerings`**: one row per *(course, faculty, slot)*, meaning one section you can pick in FFCS.
 * `course_id ... REFERENCES courses(id)` is a **foreign key**: every offering must belong to a course that exists.
@@ -189,6 +195,11 @@ erDiagram
 * `CHECK (seats_taken >= 0 AND seats_taken <= capacity)`: **the most important line in the schema**. No change
   can ever leave an offering overbooked or below zero. *Bug prevented:* overbooking, even if the Python code is wrong.
 
+* `theory_offering_id` and `theory_course_id` are set only on a lab: the theory class it goes with, and that class's
+  course. One foreign key says "this is my course's theory course", the other "that class is in this course". They share
+  `theory_course_id`, so together they allow only a class of the right course. *Bug prevented:* a lab of BCSE303 tied to a
+  MATH201 class.
+
 **`registrations`**: "this student holds a seat in this offering".
 * `UNIQUE (student_id, course_id)`: a student holds **at most one offering per course**. *Bug prevented:* a student
   sitting in two sections of CS101 at once.
@@ -201,20 +212,21 @@ erDiagram
 **`swap_status`**: an **enum**, a type that only allows the listed values: `pending`, `executed`, `cancelled`,
 `expired`. A typo like `'excuted'` is rejected.
 
-**`swap_requests`**: used by the swap endpoints (section 7). Each row means "I hold `from_offering`, I want
-`to_offering`".
+**`swap_requests`**: used by the swap endpoints (section 7). Each row means "I hold this unit, I
+want that one". A unit is an offering, plus its lab if it has one.
 * `idempotency_key TEXT NOT NULL UNIQUE`: the client attaches a unique key to each request. If the network fails
   and the client sends the same request again, the second insert breaks the UNIQUE rule, so the request can't be
   applied twice. *Bug prevented:* double execution on retry.
-* `CHECK (from_offering_id <> to_offering_id)`: you can't ask to swap a section for itself.
+* `CHECK ((from_offering_id, from_lab_offering_id) IS DISTINCT FROM (to_offering_id, to_lab_offering_id))`: you can't ask
+  to swap a unit for itself, but you can ask for the same theory class with another lab. `IS DISTINCT FROM` is `<>` that
+  also works when a value is null.
 
 **Indexes** (the last lines of the file) work like a book's index: they let PostgreSQL find rows without
 scanning the whole table.
-* `idx_swap_pending` speeds up "find pending requests from offering X to offering Y", which swap matching does
-  on every request.
+* `idx_swap_pending` speeds up finding the pending requests, which every new trade request does.
 * `idx_registrations_offering` speeds up "who is in offering X?".
 * `uq_swap_one_pending` is a *unique* index, so it's also a rule: one pending swap request per student per
-  offering given up. Section 7.5 explains it.
+  offering given up. Section 7.7 explains it.
 
 ---
 
@@ -303,7 +315,7 @@ So: **one request = one connection = one transaction.** A request either fully h
 
 ### 5.3 Endpoints for creating things: "let the database decide"
 
-`POST /students` (`main.py:100`), `POST /courses` (`main.py:130`), and `POST /offerings` (`main.py:164`) all follow
+`POST /students`, `POST /courses` and `POST /offerings` (`create_student` and so on in `main.py`) all follow
 one pattern:
 
 ```sql
@@ -325,25 +337,31 @@ RETURNING id
 "not there", and both insert. That's a race condition. With `ON CONFLICT` the **database** decides, in one atomic
 step, using the UNIQUE rule. That's what "let the database decide" means.
 
-`POST /offerings` also has to handle a `course_id` that doesn't exist. The foreign key makes PostgreSQL raise
-`ForeignKeyViolation`. We catch it and answer `400 Bad Request`. The INSERT is wrapped in `with conn.transaction():`
-so the failed statement is cleanly undone (section 6.2 explains why).
+`POST /offerings` also has to handle a `course_id` that doesn't exist, and to check that a lab names a theory class of the
+right course (`theory_course_for`). These checks *do* read first and insert second. That is safe here because courses and
+offerings are never deleted, and their links never change, so what was read is still true at the insert. The foreign keys
+are the backup.
+
+`POST /courses` can break a second UNIQUE rule: the theory course may already have a lab course. PostgreSQL then raises
+`UniqueViolation`, which we catch and answer with `409`. The INSERT is wrapped in `with conn.transaction():` so the failed
+statement is cleanly undone (section 6.2 explains why).
 
 `raise HTTPException(...) from None`: `from None` hides the original database error from the error printout.
 It's tidiness only.
 
-### 5.4 `POST /registrations`: register (`main.py:235`, `ledger.py:68`)
+### 5.4 `POST /registrations`: register (`create_registration`, `ledger.place`)
 
-The route itself is two lines: it calls `ledger.place` and turns the result into a `Registration`. All the work
-is in **the registration ledger** (`ledger.py`), the only code that creates, moves or deletes registrations or
+The route asks `units.chosen_unit` which offerings the student is taking (a theory class and its lab, or a single
+offering; section 7.2), hands that unit to `ledger.place`, and turns the result into a `Registration`. The seats are the
+job of **the registration ledger** (`ledger.py`), the only code that creates, moves or deletes registrations or
 changes `seats_taken`. The ledger knows nothing about HTTP: when it refuses (offering full, student unknown...)
 it raises its own error, such as `ledger.OfferingFull("Offering is full")`, and one exception handler in
-`main.py` (`main.py:25`) turns each kind into its status code with the message as `detail`. By the time that
+`main.py` (`ledger_error`) turns each kind into its status code with the message as `detail`. By the time that
 handler runs, FastAPI has already passed the error through `get_db`, so the request's transaction is rolled back.
 
 Step by step, inside `place`:
 
-1. **Take a seat, but only if one is free**, in a single statement:
+1. **Take a seat in each offering of the unit, lowest id first, but only if one is free**, in a single statement each:
    ```sql
    UPDATE offerings SET seats_taken = seats_taken + 1
    WHERE id = %s AND seats_taken < capacity
@@ -353,7 +371,7 @@ Step by step, inside `place`:
    also gives us the offering's course, so the client never has to send it.
 2. **No row came back?** Check whether the offering exists at all. If not: `UnknownOffering` → `400 Offering
    does not exist`. If it does: `OfferingFull` → `409 Offering is full`.
-3. **Insert the registration** with the course from step 1.
+3. **Insert the registrations**, each with its course from step 1.
 4. **The insert fails?**
    * `UniqueViolation`: the student already holds an offering in this course → `AlreadyInCourse` → `409`.
    * `ExclusionViolation`: the offering's class times overlap a class the student already has → `Clash` →
@@ -362,9 +380,14 @@ Step by step, inside `place`:
    An unknown student is caught just before the insert, when `place` locks the student's row and finds none:
    `UnknownStudent` → `400`.
 
-   In every case the seat taken in step 1 must be given back. That's the job of `with conn.transaction():`,
-   which wraps steps 1–3. An error inside the block undoes **both** the seat change and the insert. They succeed
+   In every case the seats taken in step 1 must be given back. With a unit that includes "the theory had a seat, but the
+   lab was full". That's the job of `with conn.transaction():`,
+   which wraps steps 1–3. An error inside the block undoes **every** seat change and insert. They succeed
    or fail together.
+
+For a repeater the route checks one more thing: that they don't already hold the *other* part of the course. It checks
+**after** `place`, while the student's row is still locked. If two requests, one for each part, arrive together, the second
+one waits for that lock and then sees what the first one took. Checking before `place` would let both pass.
 
 ```mermaid
 sequenceDiagram
@@ -376,48 +399,39 @@ sequenceDiagram
     C->>F: POST /registrations {"student_id": 1, "offering_id": 7}
     F->>F: Validate JSON with RegistrationCreate (else 422)
     F->>E: call with conn (from get_db)
-    E->>L: place(conn, 1, 7)
+    E->>L: place(conn, 1, (7,))
     L->>P: SAVEPOINT (with conn.transaction())
     L->>P: UPDATE offerings ... WHERE id=7 AND seats_taken < capacity
     P-->>L: course_id (and row 7 is now LOCKED)
     L->>P: INSERT INTO registrations ...
     P-->>L: new id
     L->>P: RELEASE SAVEPOINT
-    L-->>E: Placement(registration_id, course_id)
+    L-->>E: [Placement(registration_id, course_id, offering_id)]
     E-->>F: Registration(...)
     F->>P: COMMIT (get_db cleanup, lock released)
     F-->>C: 201 Created + JSON
 ```
 
-### 5.5 `DELETE /registrations/{id}`: drop (`main.py:252`, `ledger.py:112`)
+### 5.5 `DELETE /registrations/{id}`: drop (`drop_registration`, `ledger.remove`)
 
-The route calls `ledger.remove`, then cancels the student's pending swap requests from the offering they left,
-in the same transaction. The cancelling stays in the route on purpose: the ledger knows nothing about swap
-requests, so any booking system could use it.
+Theory and lab are dropped together, whichever of the two registrations was named. The route:
+
+1. Takes the **shared trade lock** (section 7.6). Until this transaction ends no trade can run, so nothing it reads next can
+   be moved. Other drops can still run beside it.
+2. Finds the whole unit with `units.held_unit`. Nothing there? `404`.
+3. Calls `ledger.remove` with the registration ids of the unit.
+4. Cancels the student's pending trade requests that give up this unit. This stays in the route on purpose: the ledger
+   knows nothing about trade requests, so any booking system could use it.
 
 Inside `remove`:
 
-1. Look up the registration's `offering_id`. If it's missing: `RegistrationNotFound` → `404`.
-2. **Lock the whole course first**: `lock_course` takes `SELECT ... FOR UPDATE` on every offering of the
-   course, lowest id first, the same locks swap requests and cancels take. `FOR UPDATE` takes the same row lock
-   an UPDATE would, without changing anything. The result is never used: the lock is the point.
-3. `DELETE ... RETURNING student_id, offering_id`. If the delete finds nothing, another request dropped it while
-   we waited for the locks: `404`.
-4. Give the seat back to the offering the delete returned: `UPDATE offerings SET seats_taken = seats_taken - 1`.
-   Steps 3 and 4 run in a savepoint, so they succeed or fail together.
+1. Lock the offerings, lowest id first. The result of that query is never used: the lock is the point.
+2. `DELETE ... RETURNING student_id, offering_id`. If it finds fewer rows than asked for, another request dropped them while
+   we waited: `RegistrationNotFound` → `404`, and nothing is changed.
+3. Give each seat back: `UPDATE offerings SET seats_taken = seats_taken - 1`. All of this runs in a savepoint, so it
+   succeeds or fails together.
 
-Why lock the **course**, when the registration is in one offering? Because the read in step 1 took no lock: a
-swap may move the registration to another offering before we get the locks. But a swap never leaves the course
-(the course of a registration never changes), so locking every offering of the course covers wherever the
-registration is now, and once we hold the locks no swap can move it. The delete then returns the offering it
-was *really* in, and the seat goes back there. An earlier version locked only the offering it read in step 1, and
-needed a retry loop for the case where a swap had moved the registration meanwhile. The course lock removed the
-loop. Its cost: while a drop runs, registrations into other offerings of the same course wait a moment.
-
-The locks last until the transaction ends, so the route's request cancelling, which runs after `remove`, is
-covered too: no swap can be using those requests while they are cancelled.
-
-Why lock before touching the registration? Register also touches the offering first, then the registration.
+Why lock the offerings before touching the registrations? Register also takes offerings first, then registrations.
 Keeping the same order everywhere prevents deadlocks (section 6.4).
 
 Why give the seat back last? An earlier version gave it back *before* the delete, and undid that if the delete
@@ -450,15 +464,15 @@ psycopg's `with conn.transaction():` behaves in one of two ways:
   connection stays usable.
 
 Both cases happen in this project:
-* In `create_registration`, the block is the first thing the request does, so it's a real `BEGIN ... COMMIT`.
-* In `drop_registration`, the SELECT runs first and has already started a transaction, so the block is a savepoint.
+* In `create_swap_request`, the block is the first thing the request does, so it's a real `BEGIN ... COMMIT`.
+* In `create_registration`, a SELECT runs first and has already started a transaction, so the block is a savepoint.
 * In the **tests**, every request runs inside the test's own outer transaction (section 8), so these blocks are
   always savepoints. That's why the test can keep querying after a failed request.
 
 **Why use the block at all, if the whole request rolls back on error anyway?** Honestly, in the running app the
 request-level rollback (section 5.2) would also give the seat back. The block makes "these statements succeed or
 fail together" a property **of the function itself**, so it stays correct even when the caller catches the error
-and keeps using the connection. The tests do exactly that, and swap execution will too.
+and keeps using the connection. The tests do exactly that, and so does a trade that catches a clash.
 
 ### 6.3 Row locks: two students, one last seat
 
@@ -492,15 +506,16 @@ A **deadlock** happens when two transactions wait for each other forever:
 * T2 locks row B, then wants row A.
 * Neither can move. (PostgreSQL detects this after about a second and kills one of them with an error.)
 
-The standard cure is to **always lock rows in the same order**. Offerings are always locked before
-registrations, and several offerings always in ascending `id` order:
+The standard cure is to **always take locks in the same order**. Everyone uses this one:
 
-* Register locks the one **offering** it takes a seat in, then the **student** (section 6.5), then inserts the
-  **registration**.
-* A swap locks the course's offerings, then **every student it moves**, lowest `id` first. So everyone takes
-  offerings before students, and students in one order.
-* Drop, swap requests and cancels lock **every offering of the course**, lowest `id` first (`lock_course`), then
-  touch registrations or swap requests.
+> trade lock → offerings (lowest id first) → students (lowest id first) → registrations
+
+| Action | Trade lock | Offerings | Students |
+|---|---|---|---|
+| Register | none | the 1 or 2 it takes seats in | the student |
+| Drop | shared | the 1 or 2 it gives back | none |
+| Create a trade request | exclusive | none | everyone in the circle |
+| Cancel a trade request | exclusive | none | none |
 
 Two requests can wait on each other, but never in a circle.
 
@@ -514,12 +529,11 @@ re-registering for the same offering at the same moment could then deadlock:
 | 3 | | `INSERT` registration → same student and course, so the UNIQUE check waits for the drop |
 | 4 | `UPDATE offerings` → waits for the register | |
 
-That's why drop starts with `SELECT ... FOR UPDATE` on the course's offerings, even though it never uses the
-result.
+That's why drop locks the offerings first, even though it never uses the result of that query.
 
-This matters even more for swaps (section 7). A swap touches several offerings, and two swaps between the same
-pair (X→Y and Y→X) would lock them in opposite orders if each locked its own `from` first. So every swap locks
-all the course's offerings in ascending `id` order, whichever direction it goes.
+"Lowest id first" matters as soon as someone locks two rows of a kind. If one student registers for `(theory, lab)` and
+another request locked `(lab, theory)`, each could hold one and wait for the other. Sorted by id, both go for the same row
+first, and the second one simply waits.
 
 ### 6.5 Timetable clashes: the database refuses them
 
@@ -557,12 +571,12 @@ crash into a proper answer.
 
 **Clashes in swaps** are caught at three points:
 
-1. **When the request is made.** If `to_offering` overlaps one of the student's *other* courses → `409`. The offering
+1. **When the request is made.** If any part of the wanted unit overlaps something the student *keeps* → `409`. The unit
    they are giving up doesn't count.
 2. **When looking for a cycle.** `usable_requests` expires pending requests that clash with something the student
    registered for since asking, so the search never builds a cycle on them.
-3. **When moving.** A student can still register a clashing course between points 2 and 3, because that course has
-   its own locks. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the new request is saved
+3. **When moving.** A student can still register a clashing course between points 2 and 3, because registering doesn't
+   take the trade lock. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the new request is saved
    as `pending`.
 
 **How it is tested.** One student registers for 10 clashing courses at once: exactly one succeeds. With the
@@ -571,122 +585,198 @@ constraint removed on purpose, all 10 succeed, so the test does catch the bug. A
 
 ---
 
-## 7. Two-way swaps
+## 7. Trades: units, circles and the trade lock
 
-Asha holds offering X and wants Y. Ravi holds Y and wants X. This section explains how SeatSwap swaps them
-atomically. The code is `create_swap_request` (`main.py:362`) and `execute_matching_swap` (`main.py:448`).
+Asha has a seat she would give up, and wants a different one. So do Ravi and Meera. This section explains how SeatSwap
+finds a set of students whose wishes fit together, and moves them all at once. The code is `create_swap_request`,
+`usable_requests` and `execute_cycle` in `main.py`, `find_cycle` in `cycles.py`, `units.py`, and `rotate` in
+`ledger.py`.
 
-### 7.1 The key idea: a swap never frees a seat
+A trade can be for another faculty, another slot, another subject in the same slot, or another subject and slot. The
+code has no special case for any of them: each is just "I hold this, I want that".
 
-The whole swap is two updates:
+### 7.1 The key idea: a trade never frees a seat
 
-```sql
-UPDATE registrations SET offering_id = Y WHERE student_id = Asha AND offering_id = X;
-UPDATE registrations SET offering_id = X WHERE student_id = Ravi AND offering_id = Y;
-```
-
-`seats_taken` never changes: X loses Asha and gains Ravi, and Y loses Ravi and gains Asha. That gives two
+Say Asha holds X and wants Y, and Ravi holds Y and wants X. In one transaction, Asha's registration moves to Y and
+Ravi's to X. `seats_taken` never changes: X loses Asha and gains Ravi, and Y loses Ravi and gains Asha. That gives two
 properties:
 * **No seat is ever free**, not even for a moment, so there is no window for a third student. That's the FFCS
   problem this project exists to solve.
-* **Full offerings can swap**, which is the normal case in FFCS.
+* **Full offerings can trade**, which is the normal case in FFCS.
 
 Compare it with "drop X, then register Y", which is how FFCS works today. The drop frees a seat that anyone can
-take. And if both offerings are full, the register fails because Y is still full, so the swap can never work
+take. And if both offerings are full, the register fails because Y is still full, so the trade can never work
 that way at all.
 
-### 7.2 The API
+### 7.2 Units: theory and lab move together
+
+At VIT a student picks a theory class and then one of the labs tied to it. Taking only one of the two isn't allowed,
+unless they passed the other part before. In the database they are two offerings, each with its own seats:
 
 ```text
-POST /swap-requests   {"student_id", "from_offering_id", "to_offering_id", "idempotency_key"}
+BCSE303L  Dr. P   B1+TB1     70 seats   theory
+BCSE303P  Dr. P   L39+L40    35 seats   lab, tied to Dr. P's theory class
+BCSE303P  Dr. S   L41+L42    35 seats   lab, tied to Dr. P's theory class
+```
+
+A **unit** is what a student takes, drops or trades as one thing. In Python it is a tuple of offering ids:
+`(theory, lab)`, or `(offering,)` for a course with one part.
+
+| Who | Registers with | Unit |
+|---|---|---|
+| Fresh student, or one who failed both parts | `offering_id` = theory, `lab_offering_id` = one of its labs | `(theory, lab)` |
+| Anyone, in a one-part course | `offering_id` | `(offering,)` |
+| Repeater, who failed one part | `offering_id` = that part, `repeating: true` | `(theory,)` or `(lab,)` |
+
+* **The links.** A lab course has a `theory_course_id`, and a lab offering has a `theory_offering_id`. Two foreign keys
+  that share a column make sure a lab can't be tied to a class of some other course.
+* **Who knows the rules.** `units.py` decides which offerings make a unit. The ledger only sees a tuple and does all of
+  it or none of it: if the lab is full, the theory seat goes back too.
+* **Dropping either part drops both** (`held_unit` finds the other one).
+* **A repeater can only trade for the same part of the same course.** If a full student took a repeater's theory seat, the
+  lab seat that student gave up would be left free. So only another repeater can take that seat, and any other request
+  is refused at once instead of waiting forever.
+* **`repeating` is trusted.** The college's system knows the results; SeatSwap doesn't.
+
+### 7.3 The API
+
+```text
+POST /swap-requests   {"student_id", "from_offering_id", "to_offering_id", "to_lab_offering_id", "idempotency_key"}
 GET  /swap-requests/{id}
 POST /swap-requests/{id}/cancel
 ```
 
-A swap request means "I hold `from`, I want `to`". `POST` answers with the request, including its `status`:
+`to_lab_offering_id` is needed only when the wanted course has a lab. `from_offering_id` is the theory class if the
+student holds both parts; the server looks up their lab and shows it as `from_lab_offering_id`. Asking for the same
+theory class with another lab is a normal trade: it changes the lab group.
 
 | Answer | When |
 |---|---|
-| `201`, status `pending` | Saved; nobody is waiting to go the other way yet |
-| `201`, status `executed` | Saved and swapped straight away with a waiting opposite request |
+| `201`, status `pending` | Saved; no circle can be made yet |
+| `201`, status `executed` | Saved, and it completed a circle, so everyone in it has moved |
 | `200` | A retry: this idempotency key was already used for the same request, so the stored one comes back |
-| `409` | The student doesn't hold `from`, already has a pending request from it, or the key was used for a *different* request |
-| `400` | `to` doesn't exist or is in a different course |
-| `422` | Invalid input, including `from == to` and any attempt to set `status` |
-
-A request moves through these statuses:
+| `409` | The student doesn't hold `from`, already has a pending request from it, already holds the wanted course, would have a clash, or used the key for a *different* request |
+| `400` | `to` doesn't exist, isn't a complete unit, is what the student already holds, or isn't allowed for a repeater |
+| `422` | Invalid input, including `from == to` with no lab, and any attempt to set `status` |
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: POST, no match yet
-    [*] --> executed: POST, matched at once
-    pending --> executed: an opposite request arrives
-    pending --> expired: matched, but the student had left from_offering (safety net)
-    pending --> cancelled: POST .../cancel, or the student dropped from_offering
+    [*] --> pending: POST, no circle yet
+    [*] --> executed: POST, completes a circle
+    pending --> executed: a later request completes a circle
+    pending --> expired: it can't run any more (7.5)
+    pending --> cancelled: POST .../cancel, or the student dropped the unit
 ```
 
-`GET` lets a student whose request was `pending` check later whether it went through.
+### 7.4 Finding a circle
 
-### 7.3 What `POST /swap-requests` does, step by step
+Draw every unit as a dot, and every pending request as an arrow from the unit held to the unit wanted. A set of trades
+that fits together is a **circle** of arrows:
 
-Everything below runs in **one transaction**. If any step fails, no request is saved and no registration moves.
+```mermaid
+flowchart LR
+    X["Dr. Rao, CS101"] -- Asha --> Y["Dr. Iyer, CS101"]
+    Y -- Ravi --> Z["(theory, lab) of BCSE303"]
+    Z -- Meera --> X
+```
 
-1. **Lock both offerings, lowest id first** (`SELECT ... FOR UPDATE`). From here on, every request involving
-   these two offerings runs one at a time.
+Everyone moves along their arrow, so every offering loses as many students as it gains. A two-way swap is a circle of
+two. Both parts of a unit must match: someone giving up Dr. P's theory with lab L39 can't satisfy a request for it with
+lab L41.
+
+`find_cycle` looks for the **shortest** circle through the new request, with at most 5 students, and prefers older
+requests among equally short ones. It is plain Python and doesn't touch the database.
+
+**No student twice.** A student may have two requests pending, such as CS101 → MA101 and PHY101 → ENG101, but may appear
+only once in a circle. This rules out a plain breadth-first search, which remembers just *one* way to reach each dot: if
+that way uses Asha and she is needed again later, the search gives up, though another way without her may exist. The
+student would see `pending` and nobody would notice the bug. So `find_cycle` works in three steps:
+
+1. **Drop arrows that can't matter.** If 200 students want the same trade, only the oldest 5 are kept. The rest of a
+   circle has at most 4 people, so one of those 5 is always unused.
+2. **Measure distances.** Work backwards from the start to find how many arrows each dot is from it at best.
+3. **Try lengths in order: 2, 3, 4, 5.** For each one, walk the arrows, skipping students already in the path and dots
+   that are too far away for the steps left. The first circle found is the shortest.
+
+A test compares it with a brute-force search on 400 small random graphs.
+
+### 7.5 What `POST /swap-requests` does, step by step
+
+Everything below runs in **one transaction**. If any step fails, no request is saved and nobody moves.
+
+1. **Take the trade lock** (7.6). From here until the end, no other trade request, cancel or drop can run.
 2. **Look up the idempotency key.** If it was used before: the same request gets the stored one back (`200`); a
-   different request gets `409`. This comes *before* validation on purpose. If Asha's request has executed and
+   different request gets `409`. This comes *before* validation on purpose. If Asha's trade has executed and
    her app retries it, she no longer holds X. Validating first would answer "you don't hold X" (`409`) to a
    request that actually succeeded.
-3. **Validate**: the student holds `from`, and `to` exists and is in the same course.
-4. **Insert** the request as `pending`. `ON CONFLICT (idempotency_key) DO NOTHING` covers two copies of the
-   same request racing. The partial unique index (section 7.5) turns a second pending request into `409`.
-5. **Look for a match** (`execute_matching_swap`): pending requests going the other way (Y→X), oldest first.
-   For each one:
-   * Does the partner still hold Y? If not, mark that request `expired` and try the next one.
-   * If yes, move both registrations (`move_registration`, `main.py:438`), mark both requests `executed`, and
-     stop.
+3. **Validate**: find the unit the student holds, check that they want a complete unit, that they don't already hold
+   that course, and that it doesn't clash with anything they keep.
+4. **Insert** the request as `pending`.
+5. **Expire requests that can't run** (`usable_requests`): the student no longer holds exactly that unit, has registered for
+   something that clashes, or has got a class of the wanted course some other way. Step 3 and this step use the same SQL
+   conditions, written once (`CLASHES`, `HOLDS_WANTED_COURSE`).
+6. **Find a circle** among the rest (7.4). None? The request stays `pending`.
+7. **Move everyone** (`ledger.rotate`) and mark the requests `executed`.
 
-Step 5 **checks, then acts**: "does the partner still hold Y?", then "move them". In section 6.3, splitting the
-check from the act was exactly the bug. Here it's safe, because both offering locks are held from the check to
-the act, so no register, drop or other swap on X or Y can change anything in between. The rule isn't "never
-check then act". It's **never let the state change between the check and the act**.
+`rotate` first checks that the moves are *balanced*: every single offering is given up exactly as often as it is taken.
+For each student it then removes the old class times, moves the registrations, and saves the new times. A move inside a
+course keeps the registration's id. A move into another course makes a **new registration with a new id**. Otherwise a
+drop sent just before the trade could arrive just after it and delete the class the student had traded for. Now that
+drop gets a `404`.
 
-`move_registration` and the "mark both executed" step also check that they changed exactly the rows they
-expected (one registration each, two requests). If not, they raise an error and the whole transaction rolls
-back. With the locks in place that can't happen, but if a future change breaks the locking, the result is a loud
-error instead of a half-done swap.
+Between steps 5 and 7 a student can still register for some other class, because registering doesn't take the trade
+lock. If that makes a move impossible, the database refuses it (section 6.5), `rotate` undoes the whole circle, and the
+new request stays `pending`.
 
-Here are Asha and Ravi submitting at the same moment:
+### 7.6 The trade lock
+
+All trades share **one lock for the whole system**, `ledger.lock_trades`. It is a PostgreSQL **advisory lock**: a lock on a
+number we choose instead of on a row. It is released when the transaction ends.
+
+It has two strengths. **Exclusive** means nobody else may hold it at all. **Shared** means others may hold it too, as long
+as they also asked for shared.
+
+| Action | Trade lock | Why |
+|---|---|---|
+| Create a trade request | exclusive | One at a time, so two requests that complete each other can't miss each other |
+| Cancel a trade request | exclusive | A request can't be cancelled while a circle is using it |
+| Drop | shared | Drops run side by side, but a trade can't move a registration that is being dropped |
+| Register | none | Registering never waits for a trade request to search |
+
+Here are Asha and Ravi asking at the same moment:
 
 ```mermaid
 sequenceDiagram
     participant A as Asha (X→Y)
     participant P as PostgreSQL
     participant R as Ravi (Y→X)
-    A->>P: lock X, lock Y
-    R->>P: lock X ... waits for Asha
-    A->>P: insert request (pending), no opposite request found
-    A->>P: COMMIT (locks released)
-    P-->>R: lock X, lock Y granted
+    A->>P: take the trade lock
+    R->>P: take the trade lock ... waits for Asha
+    A->>P: insert request (pending), no circle found
+    A->>P: COMMIT (lock released)
+    P-->>R: lock granted
     R->>P: insert request, finds Asha's committed request
-    R->>P: move both registrations, mark both executed
+    R->>P: move both students, mark both executed
     R->>P: COMMIT
 ```
 
-### 7.4 What the locks prevent
-
-| Problem | Without the locks | How the locks fix it |
+| Problem | Without the lock | With it |
 |---|---|---|
-| **Missed match** | Asha and Ravi submit together. Neither can see the other's uncommitted request, so both stay `pending` forever. Nothing crashes; the bug is silent. | The second request waits, then sees the first one's committed request and matches it. |
-| **Double claim** | Ravi and Meera (both Y→X) find Asha's pending request at the same time, and both try to swap with her. | They run one at a time, so the second sees Asha's request is already `executed`. |
-| **Deadlock** | Two swaps, or a swap and a register, lock rows in different orders. | Every operation locks offerings first, lowest id first (section 6.4). Swaps touch two offerings, so the "lowest id first" part matters here. |
-| **Retry during a swap** | Two copies of one request both miss the key lookup; the second then fails validation because the first already swapped. | The lookup happens after the locks, so the second copy sees the first one's result. |
+| **Missed match** | Neither can see the other's uncommitted request, so both stay `pending` forever. Nothing crashes; the bug is silent. | The second one waits, then sees the first one's request. |
+| **Double claim** | Two requests both pick Asha's as their partner. | They run one at a time, so the second sees hers is already `executed`. |
+| **Cancel during a trade** | A student is told "cancelled" and is moved anyway. | The cancel waits, then answers `409`. |
 
-The trade-off: a swap briefly blocks registrations into X and Y while it holds the locks. It's a few
-milliseconds per swap, and in return the system is simple and correct. Week 4's load tests will measure the
-actual cost.
+**Why one lock, and not one per course?** An earlier version locked the offerings of one course, which was enough while a
+swap stayed inside a course. Now a circle can pass through any course, and we only know which ones after searching. If we
+locked just the courses of the two units, two halves of one circle could search at the same time and miss each other.
 
-### 7.5 One pending request per offering: the partial unique index
+**The cost** is that trade requests run one at a time, so there is a limit on how many fit in a second. Week 4 measures it.
+Registering, which is most of the traffic, doesn't take the lock.
+
+**Why a trade locks no offerings.** It never changes `seats_taken`. A student registering at the same moment sees a full
+class stay full.
+
+### 7.7 One pending request per unit: the partial unique index
 
 ```sql
 CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offering_id)
@@ -694,36 +784,39 @@ CREATE UNIQUE INDEX uq_swap_one_pending ON swap_requests (student_id, from_offer
 ```
 
 A normal `UNIQUE` applies to every row. A **partial** unique index only counts rows that match its `WHERE`.
-Here, a student can't have two *pending* requests giving up the same offering, so two of their requests can
-never both execute. Finished requests (`executed`, `cancelled`, `expired`) stay as history and don't block new
-ones. Without the `WHERE`, an old expired X→Y request would stop Asha from ever asking to swap X again.
+Here, a student can't have two *pending* requests giving up the same unit. Finished requests (`executed`, `cancelled`,
+`expired`) stay as history and don't block new ones. Without the `WHERE`, an old expired X→Y request would stop Asha from
+ever asking to trade X again.
 
-A student holds one offering per course, so in practice this means one pending swap per course. The one gap is
-in section 10.
+She can have a request pending for each of her courses. If two of them want the same course, the first to run wins and the
+next search expires the other.
 
-### 7.6 How the swap is tested
+### 7.8 How trades are tested
 
-`tests/test_swap_requests.py` sends one request at a time and checks the logic:
-* the index rules, directly in SQL;
-* creating and reading requests, retries with the same key, and every validation error;
-* matching: a swap between two **full** offerings (seat counts stay at 1 and 1), same-direction requests not
-  matching, the oldest request matched first, a stale partner expired and skipped, and a retry after the swap
-  not swapping anyone back.
+| File | What it checks |
+|---|---|
+| `tests/test_cycles.py` | The search alone, without a database, including the comparison with brute force |
+| `tests/test_units.py` | Links between labs and theory, and registering and dropping both |
+| `tests/test_ledger.py` | Moving units: all or nothing, balanced, seat counts unchanged |
+| `tests/test_swap_requests.py` | The API, one request at a time: each kind of trade, every refusal, retries, expiry, cancel |
+| `tests/test_concurrency.py` | Many requests at once (section 8.3) |
 
-`tests/test_concurrency.py` checks behavior under real concurrency (how it works is in section 8.3). Each test
-was also run with the offering locks **removed**, to see what it really guards:
+The most important concurrency tests for trades:
 
-| Test | With the locks | Without the locks | What it really guards |
-|---|---|---|---|
-| `test_outsiders_cannot_take_a_seat_during_a_swap`: two full offerings swap while 20 outsiders try to register | Swap executed, all 20 outsiders get 409, seats stay 1 and 1 | Still passes | The design: a swap never frees a seat. It would catch a switch to drop-then-register. |
-| `test_opposite_requests_never_miss_each_other`: 10 students go X→Y and 10 go Y→X at once | All 20 executed | **Failed every run** (1–2 requests got 500) | The locks. Without them, two requests claim the same partner. |
-| `test_simultaneous_retries_apply_the_swap_once`: one request sent 20 times at once | One 201, nineteen 200s, one swap | Still passed | That retries never apply twice. It is weak at catching the lock-before-lookup order, because that timing window is tiny. |
+| Test | What it shows |
+|---|---|
+| `test_opposite_cross_course_requests_never_miss_each_other` | 10 students go (theory, lab) → another course and 10 the reverse, all at once and all full. All 20 execute. |
+| `test_outsiders_cannot_take_a_seat_during_a_cross_course_trade` | 28 outsiders try for the theory, the lab, both, or the other course during a trade. All get `409`. |
+| `test_drop_waiting_while_a_trade_moves_the_student_to_another_course` | A late drop gets `404` and the traded seat is kept. |
+| `test_dropping_theory_and_lab_at_once` | Two drops of one unit: one `204`, one `404`, each seat back once. |
+| `test_registers_drops_and_trades_mixed` | 40 mixed requests on 10 students: no 500s, right seat counts, no clashes, nobody with half a course. |
 
-Without the locks, the 500s were not corrupted data. `move_registration` found that a partner had already been
-moved, raised an error, and the transaction rolled back. The database stayed correct even with the main
-protection removed: defense in depth again.
+**Do these tests really need the lock?** With `lock_trades` replaced by a function that does nothing, both
+opposite-request tests failed in 3 of 3 runs: 2 to 6 of the 20 requests got a `500`, because two requests had claimed the same
+partner. The data stayed correct even then: `_move` noticed that a student no longer held the unit, raised an error, and
+the transaction rolled back.
 
-### 7.7 Cancelling a request
+### 7.9 Cancelling a request
 
 `POST /swap-requests/{id}/cancel` withdraws a pending request.
 
@@ -733,28 +826,19 @@ protection removed: defense in depth again.
 | `409` | Too late: it was already `executed` (the student has moved) or `expired` |
 | `404` | No such request |
 
-**Why cancel takes the course locks.** Cancel locks every offering of the course (`lock_course`), the same as
-creating a request. Without that, a cancel could change a request while a swap was halfway through using it:
-the swap had already read it as `pending` and put it in a cycle. Two things went wrong when the lock was removed
-on purpose (3 of 5 runs of `test_cancels_racing_the_requests_that_would_match_them` failed):
-* the swap then found it couldn't mark the request `executed` and answered **500**;
-* worse, a student was told **"cancelled" while actually being moved**.
+Cancel takes the trade lock *before* it reads the request, so what it reads can't change before it acts. When cancel took no
+lock (tried on purpose in an earlier version), 3 of 5 runs of `test_cancels_racing_the_requests_that_would_match_them`
+failed: some swaps answered **500**, and worse, a student was told **"cancelled" while actually being moved**.
 
-With the lock, cancel and swap take turns. After getting the lock, cancel reads the request again, because a
-swap may have executed it while cancel was waiting.
-
-**A drop cancels too.** When a student drops an offering, their pending requests to give it up are cancelled
-in the same transaction. Those requests could never run anyway. Before this change they sat as `pending` until
-some later swap search marked them `expired`. Now that a drop cleans up after itself, expiry is a safety net
-for registrations removed outside the API. Expiry also covers requests that clash with a course the student has
-registered for since asking (section 6.5).
+**A drop cancels too.** When a student drops a unit, their pending requests to give it up are cancelled
+in the same transaction. Those requests could never run anyway.
 
 ---
 
 ## 8. The tests
 
-Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 61 tests in 6
-files. The full run takes about a minute, mostly the concurrency tests.
+Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 239 tests in 10
+files. The full run takes a few minutes, mostly the concurrency tests.
 
 ### 8.1 `tests/conftest.py`: shared setup
 
@@ -766,7 +850,7 @@ naming them as a parameter (`def test_x(client, db):`).
 with get_connection() as conn, conn.transaction(force_rollback=True):
     conn.execute("CREATE SCHEMA seatswap_test")
     conn.execute("SET LOCAL search_path TO seatswap_test")
-    conn.execute(schema.read_text(encoding="utf-8"))
+    load_schema(conn)
     yield conn
 ```
 * Opens one connection and starts a transaction with `force_rollback=True`. When the test ends, **everything is
@@ -774,7 +858,7 @@ with get_connection() as conn, conn.transaction(force_rollback=True):
 * Creates a fresh **schema** (a named folder of tables inside a database) called `seatswap_test`. `search_path`
   tells PostgreSQL "when I say `students`, I mean `seatswap_test.students`". `SET LOCAL` lasts only for this
   transaction.
-* Runs `schema.sql`, so every test starts with brand-new, empty tables built from the real schema.
+* `load_schema` runs `schema.sql` and the timetable, so every test starts with brand-new tables built from the real schema.
 * Result: tests **never touch your real data**, and each test starts clean. Even the `CREATE SCHEMA` is undone
   afterwards.
 
@@ -803,15 +887,14 @@ or student.
 | `test_register_takes_a_seat` | Registration saved but `seats_taken` not increased |
 | `test_full_offering_is_rejected`, `test_zero_capacity_offering_is_full` | Overbooking |
 | `test_second_offering_in_same_course_is_rejected_and_seat_returned` | A seat "leaks": taken in step 1 but never given back after the insert fails |
-| `test_unknown_student_is_rejected_and_seat_returned` | Same leak, through the foreign-key path |
+| `test_unknown_student_is_rejected_and_seat_returned` | Same leak, when the student doesn't exist |
 | `test_drop_frees_the_seat` | Drop deletes the row but doesn't free the seat (and checks that someone else can then take it) |
 | `test_dropping_twice_frees_only_one_seat` | Repeating a drop frees an extra seat |
 
 `@pytest.mark.parametrize` runs one test function several times with different inputs. That's why
 `test_invalid_student_is_not_inserted`, with 4 invalid payloads, shows up as 4 separate tests.
 
-The swap tests (`tests/test_swap_requests.py` and the swap tests in `tests/test_concurrency.py`) are described
-in section 7.6.
+The trade tests are described in section 7.8.
 
 ### 8.3 `tests/test_concurrency.py`: many requests at once
 
@@ -842,9 +925,10 @@ timing makes the test deterministic.
 
 * The register race depends on timing, so a pass lowers the risk rather than proving correctness. The CHECK
   constraint is the backup.
-* No test races a register against a drop.
-* The simultaneous-retries swap test passes even without the offering locks, so it doesn't prove that the
-  idempotency key is looked up after the locks (section 7.6). Proving that would need the forced-timing trick.
+* The simultaneous-retries swap test doesn't prove that the idempotency key is looked up *after* the trade lock is taken:
+  that timing window is tiny, and an earlier version passed it without locks. Proving it would need the forced-timing trick.
+* The mixed test (40 requests at once) checks that the rules hold whatever the order. It doesn't show that every order was
+  tried.
 * The swap tests that run one request at a time share one transaction, so every request gets the same
   `created_at` (PostgreSQL's `now()` is the transaction's start time). The "oldest first" test is really decided
   by the `id` tie-breaker. In the running app each request is its own transaction, so `created_at` differs.
@@ -910,9 +994,9 @@ Do these on a throwaway Git branch so you can't damage the real code:
 git switch -c break-it
 ```
 For each exercise: make the change, **write down your prediction** (which tests fail, and with what error),
-run the tests, then compare. Undo the change with `git restore main.py` before the next one.
+run the tests, then compare. Undo the change with `git restore main.py ledger.py` before the next one.
 
-**Exercise A.** In `create_registration`, delete ` AND seats_taken < capacity` from the UPDATE.
+**Exercise A.** In `_take_seat` (`ledger.py`), delete ` AND seats_taken < capacity` from the UPDATE.
 <details><summary>Answer (predict first!)</summary>
 
 `test_full_offering_is_rejected` and `test_zero_capacity_offering_is_full` fail, and not with a wrong status code:
@@ -922,14 +1006,13 @@ they fail with a `CheckViolation` error. The Python check is gone, so the UPDATE
 to turn that into a good error message.
 </details>
 
-**Exercise B.** In `create_registration`, remove the `with conn.transaction():` line and un-indent the code inside it.
+**Exercise B.** In `place` (`ledger.py`), remove the `with conn.transaction():` line and un-indent the code inside it.
 <details><summary>Answer</summary>
 
-`test_second_offering_in_same_course_is_rejected_and_seat_returned` and
-`test_unknown_student_is_rejected_and_seat_returned` fail with `InFailedSqlTransaction`. With no savepoint, the
-failed INSERT leaves the whole test transaction **aborted**: PostgreSQL refuses every later statement until a
-rollback. So the test's next query (`seats_taken(...)`) can't run. This is exactly the "caller keeps using the
-connection" case from section 6.2.
+All the API tests still pass, but 5 tests in `tests/test_ledger.py` fail, such as
+`test_place_unit_with_full_lab_takes_nothing`: the theory seat stays taken although the lab was full. The API tests don't
+notice because `create_registration` has a savepoint of its own around `place`. Lesson: the ledger promises "all of the
+unit or nothing" to *every* caller, so that promise is tested on the ledger itself, not only through one careful caller.
 </details>
 
 **Exercise C.** In `create_student`, delete the line `ON CONFLICT (reg_no) DO NOTHING`.
@@ -939,19 +1022,18 @@ connection" case from section 6.2.
 blocks the duplicate, but nothing turns the error into a 409, so the client would get a 500.
 </details>
 
-**Exercise D.** In `create_swap_request`, replace the two-line `for` loop that locks both offerings with `pass`.
-Then run only the concurrency tests: `.venv\Scripts\python.exe -m pytest tests/test_concurrency.py`.
+**Exercise D.** In `lock_trades` (`ledger.py`), replace the last two lines of code with `pass`, so it locks nothing.
+Then run only these tests: `.venv\Scripts\python.exe -m pytest tests/test_concurrency.py -k opposite`.
 <details><summary>Answer</summary>
 
-`test_opposite_requests_never_miss_each_other` fails, usually with one or two 500s among the 20 responses. Two
-requests claimed the same partner. The second one's `move_registration` found the partner already moved,
-raised an error, and its transaction rolled back. The other two swap tests still pass (section 7.6 explains
-why). Run it a few times: the count of 500s changes from run to run, because it depends on timing.
+Both fail, with a few 500s among the 20 responses. Two requests claimed the same partner. The second one's `_move` found
+that the partner no longer held the unit, raised an error, and its transaction rolled back. Run it a few times: the count of
+500s changes from run to run, because it depends on timing.
 </details>
 
 When you're done:
 ```powershell
-git restore main.py
+git restore main.py ledger.py
 git switch main
 git branch -D break-it
 ```
@@ -962,8 +1044,8 @@ git branch -D break-it
 
 Know these. An interviewer will respect you for naming them yourself.
 
-1. **Concurrency is mostly tested.** Register-vs-register, drop-vs-drop, register-vs-drop (section 8.3), swaps
-   (section 7.6) and cancel-vs-swap (section 7.7) are tested. Section 8.4 lists the weak spots.
+1. **Concurrency is mostly tested.** Registers, drops, trades and cancels are raced against each other (sections 7.8 and
+   8.3). Section 8.4 lists the weak spots.
 
 2. **Fixed: two simultaneous drops of the same registration returned 500.** Say an offering had
    `seats_taken = 1` and the same registration was dropped twice at once, with the old drop code:
@@ -977,23 +1059,28 @@ Know these. An interviewer will respect you for naming them yourself.
    the seat back only after the delete succeeds (section 5.5). Found, reproduced, then fixed: that's a good
    interview story.
 
-3. **`swap_requests` trusts the application on two rules.** The schema doesn't force `from_offering` and
-   `to_offering` to be in the same course, and it doesn't check that the student actually holds `from_offering`.
-   `POST /swap-requests` checks both when a request is created, and the swap checks again that the partner still
-   holds their offering at execution time (section 7.3). A raw SQL insert could still break them.
+3. **`swap_requests` trusts the application on some rules.** The schema doesn't check that the student holds the unit they
+   give up, or that a lab belongs to the theory class beside it. `POST /swap-requests` checks both, and requests are checked
+   again before every search (section 7.5). A raw SQL insert could still break them.
 
 4. **Few GET endpoints.** Only swap requests can be read through the API (`GET /swap-requests/{id}`).
    Everything else is visible only through psql or the tests.
 
 5. **Fixed: no cancel, and drop left pending requests behind.** A student couldn't withdraw a pending request,
    and after a drop the old request sat as `pending` until a later swap search marked it `expired`. Both are
-   handled now (section 7.7). Anyone who knows a request's id can cancel it, because the system has no logins
+   handled now (section 7.9). Anyone who knows a request's id can cancel it, because the system has no logins
    by design.
 
 6. **Fixed: slot clashes weren't detected.** Registers and swaps that would give a student two classes at the same
-   time are now refused (section 6.5). One limit is left: if a clash appears in the instant between finding a cycle and
-   moving its students, the new request stays `pending` even if another cycle would have worked. The next request in
-   the course searches again.
+   time are now refused (section 6.5). One limit is left: if a student takes a clashing class, or the wanted course, in the
+   instant between finding a circle and moving its students, the new request stays `pending` even if another circle would
+   have worked. It can still be used when a later request completes a circle with it.
+
+7. **Trades run one at a time.** One lock for the whole system is simple to prove correct, but it limits the number of trade
+   requests per second. Week 4 measures the limit.
+
+8. **A lab course should be created before anyone registers for its theory.** If it is added later, students who hold only the
+   theory look like repeaters.
 
 ---
 
@@ -1020,7 +1107,11 @@ Know these. An interviewer will respect you for naming them yourself.
 | Idempotency key | A unique value the client sends with a request, so a retry can be recognized and answered with the original result |
 | Partial unique index | A UNIQUE rule that only counts rows matching a `WHERE`, such as "only pending requests" |
 | `SELECT ... FOR UPDATE` | Reads a row and takes the same lock an UPDATE would, without changing anything |
-| Stale request | A pending request that can no longer run because the student left the offering they offered |
+| Stale request | A pending request that can no longer run, for example because the student left the unit they offered |
+| Unit | The offerings a student takes, drops or trades as one thing: `(theory, lab)` or `(offering,)` |
+| Circle (cycle) | Requests where each student's wanted unit is the one the next student gives up, back to the first |
+| Advisory lock | A PostgreSQL lock on a number the application chooses, not on a row |
+| Shared / exclusive lock | Several may hold it together / only one may hold it, with nobody sharing |
 
 ### Questions you should be able to answer
 
@@ -1044,7 +1135,7 @@ Try answering out loud before reading the model answer.
    If the insert fails, rolling back to the savepoint gives the seat back and leaves the connection usable.
 
 5. **What is a deadlock and how does the code avoid it?**
-   Two transactions each waiting on the other's lock. We always lock offerings, then students, then touch
+   Two transactions each waiting on the other's lock. We always take the trade lock, then offerings, then students, then
    registrations, and lock several rows of a kind lowest id first. One consistent order can't form a cycle.
 
 6. **How do your tests avoid touching real data?**
@@ -1052,7 +1143,7 @@ Try answering out loud before reading the model answer.
    fresh from `schema.sql`. The API uses the same connection through FastAPI's dependency override.
 
 7. **What do your tests not cover?**
-   A register racing a drop, and the lock-before-lookup order for retries (section 8.4). Then explain how the
+   The lock-before-lookup order for retries, and every possible order of a race (section 8.4). Then explain how the
    concurrency tests work: one connection per request on committed data, and a held lock to force the worst
    timing (section 8.3).
 
@@ -1066,12 +1157,12 @@ Try answering out loud before reading the model answer.
    by giving the seat back only after the delete succeeded.
 
 10. **How does a swap stop a third student from taking a seat?**
-    The swap never frees a seat. It moves both registrations in one transaction and never changes `seats_taken`,
+    The swap never frees a seat. It moves everyone in one transaction and never changes `seats_taken`,
     so there is no moment when either offering has room. It also works when both offerings are full, which
     drop-then-register never could.
 
 11. **Two opposite swap requests arrive at the same moment. How do you make sure they match?**
-    Both lock the two offerings first, lowest id first, so they run one after the other. The second one then
+    Both take the one trade lock first, so they run one after the other. The second one then
     sees the first one's committed request and matches it. Searching before locking would let both find
     nothing and stay pending forever, with no error to show it.
 
@@ -1080,10 +1171,11 @@ Try answering out loud before reading the model answer.
     has executed since. The same key with a different request gets `409`, because returning the stored request
     would silently tell the client a request it never made was saved.
 
-13. **You check "does the partner still hold the offering?" and then act on it. Isn't that a race?**
-    Only if the state can change in between. Both offering locks are held from the check to the act, so no
-    register, drop or swap on those offerings can run in the middle. The checks on how many rows each update
-    changed are a backstop: if the locking ever broke, the swap would fail and roll back instead of half-running.
+13. **You check "does the partner still hold the unit?" and then act on it. Isn't that a race?**
+    Only if the state can change in between. The trade lock is held from the check to the act, so no drop, cancel or
+    other trade can run in the middle. A register can, but it only adds classes, and the database refuses a move that
+    would clash with one. `_move` also checks that it found every registration it expected: if the locking ever broke,
+    the trade would fail and roll back instead of half-running.
 
 14. **How do you stop a student from having two classes at once, even if both requests arrive together?**
     An exclusion constraint on the class times refuses overlapping rows for one student. Checking in Python isn't
@@ -1092,6 +1184,19 @@ Try answering out loud before reading the model answer.
 15. **If the constraint guarantees it, why also lock the student's row?**
     The constraint keeps the data right, but two simultaneous inserts can deadlock on it, and one gets a 500. The
     lock makes them take turns, so the loser gets a clear 409.
+
+16. **Why one lock for all trades instead of locking only the courses involved?**
+    A circle can pass through any course, and which ones is known only after the search. With narrower locks, two halves of
+    one circle could search at the same time and both find nothing. One lock is easy to prove correct. The price is that
+    trades run one at a time, which is measured, and registering doesn't pay it.
+
+17. **Why isn't a plain breadth-first search enough to find a circle?**
+    It remembers one way to reach each unit. If that way uses a student who is needed again later, it misses a circle that
+    exists. So the code tries each length in turn and walks the paths, skipping students already in them.
+
+18. **Why does a trade into another course give the registration a new id?**
+    A drop names a registration id. If the id moved with the student, a drop sent for the old course and delayed in the
+    network would delete the class they had just traded for. With a new id it gets a 404.
 
 ---
 
@@ -1108,3 +1213,7 @@ make the choice and write the reason in your own words.
 | 4 | Server derives `course_id` from the offering | Client sends it | A client can't lie about which course an offering belongs to | Claude (Week 1) |
 | 5 | Tests in a rolled-back transaction in a throwaway schema | Separate test database, delete rows after each test | Fast, never touches real data, nothing to clean up | Claude (Week 1) |
 | 6 | | | | You (Week 2) |
+| 7 | Theory and lab are separate offerings that move together | One combined offering, plus separate repeater offerings | Real seat counts, and a class can split into two lab groups | You (2026-12-23) |
+| 8 | One trade lock for the whole system | Lock only the courses in the circle; a background matcher | Simple to prove, and two requests can't miss each other. Costs trades per second | You (2026-12-23) |
+| 9 | A repeater trades only with a repeater of the same part | Let anyone take the seat | Otherwise a lab seat would be left free | You (2026-12-23) |
+| 10 | A trade into another course makes a new registration id | Keep the id | A late drop can't delete the class just traded for | Claude, approved by you (2026-12-23) |

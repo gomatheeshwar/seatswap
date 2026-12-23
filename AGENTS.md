@@ -39,10 +39,12 @@ Python, FastAPI, PostgreSQL 17, psycopg (raw SQL, no ORM), pytest, Locust (load 
 ## Design decisions (see schema.sql)
 
 * The database enforces invariants itself: `CHECK (seats\_taken <= capacity)` and `UNIQUE (student\_id, course\_id)`.
-* A swap request is an edge: "I hold offering X, I want offering Y" (same course). Two-way swaps are cycles of length 2,
-three-way swaps are cycles of length 3. Multi-party swaps are found by cycle detection on pending requests.
+* A unit is what a student takes, drops or trades as one thing: `(theory, lab)`, or `(offering,)` for a one-part course or
+a repeater. A swap request is an edge: "I hold unit X, I want unit Y", in any courses. Two-way swaps are cycles of
+length 2. Multi-party swaps are found by cycle detection on pending requests, each student at most once per cycle.
 * `swap\_requests.idempotency\_key` is unique, so a retried request is never applied twice.
-* Swaps run in a single transaction. Use row-level locks taken in a consistent order to avoid deadlocks.
+* Swaps run in a single transaction. Locks are always taken in this order: the one trade lock, then offerings (lowest id
+first), then students (lowest id first), then registrations.
 * `seats\_taken` is updated in the same transaction as the registration change.
 * `schema.sql` holds only generic tables. VIT's timetable rows live in `seeds/vit_timetable.sql`, so another system
 can load its own. `db.load_schema` loads both; tests and the verify skill use it.
@@ -56,7 +58,7 @@ can load its own. `db.load_schema` loads both; tests and the verify skill use it
 
 ## Status
 
-As of 2026-12-22 (Weeks 1, 2 and 3 done, plus the registration ledger refactor and timetable clash checking):
+As of 2026-12-23 (Weeks 1, 2 and 3 done, plus the registration ledger, timetable clash checking and cross-course trades):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database.
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -65,11 +67,9 @@ As of 2026-12-22 (Weeks 1, 2 and 3 done, plus the registration ledger refactor a
 (trim strings, reject empty strings and unknown fields); endpoints get a connection through the `DbConn` dependency.
 * Done: `POST /registrations` (register) and `DELETE /registrations/{id}` (drop). Register takes a seat with
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
-savepoint, so a failed insert gives the seat back. Drop locks every offering of the registration's course
-(`lock_course`, the same locks swaps take), deletes the registration and gives the seat back to the offering it was
-really in; a swap can't move it while the course is locked, so there is no retry loop. Offerings are always locked
-before registrations (consistent lock order).
-* Done: 156 pytest tests passing (the full run takes about a minute, mostly the concurrency tests). Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+savepoint, so a failed insert gives the seat back. Drop takes the shared trade lock, so no trade can move the
+registration meanwhile, then deletes it and gives the seat back.
+* Done: 239 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
@@ -77,10 +77,9 @@ foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so
 throwaway `seatswap_concurrency` schema. 50 threads race to register (checked against a deliberately broken version,
 which it caught). 20 threads drop the same registration, with the timing forced by holding the offering's row lock;
 this reproduced a 500 on simultaneous drops, now fixed.
-* Done: atomic swaps, two-way and multi-party. `POST /swap-requests` locks every offering of the course (lowest id
-first), checks the idempotency key, validates, and inserts the request. Then it marks stale pending requests in the
-course `expired` (the student no longer holds the offering they offered), and `cycles.find_cycle` (pure Python,
-breadth-first search, unit-tested without a database) finds the shortest cycle of pending requests that includes the
+* Done: atomic swaps, two-way and multi-party. `POST /swap-requests` takes the trade lock, checks the
+idempotency key, validates, and inserts the request. Then it marks pending requests that can't run any more `expired`,
+and `cycles.find_cycle` (pure Python, unit-tested without a database) finds the shortest cycle of pending requests that includes the
 new one, at most 5 students (`MAX_CYCLE_LENGTH`), oldest requests first among equally short ones. Every student in the
 cycle moves in the same transaction, so all move or none do; `seats_taken` never changes, so no seat is ever free
 and full offerings can swap. A two-way swap is a cycle of length 2. `GET /swap-requests/{id}` reads a request. A partial unique index allows one pending request per student
@@ -93,19 +92,17 @@ the two-offering locks of Week 2 it failed 3 of 3 runs, 2 to 7 requests getting 
 during a three-way swap. A forced-timing test reproduced a drop that waited while a swap moved the registration and
 gave the seat back to the wrong offering (wrong counts, so overbooking became possible); now fixed.
 * Done: `POST /swap-requests/{id}/cancel` (pending -> cancelled; a repeat cancel returns the same answer; executed or
-expired -> 409). It takes the same course locks as creating a request (`lock_course`), then re-reads the request.
+expired -> 409). It takes the trade lock, like creating a request, before reading the request.
 Without the lock, the cancel-vs-swap race test failed 3 of 5 runs (500s, and a student told "cancelled" who had been
 moved). A drop cancels the student's pending requests from that offering in the same transaction, so expiry is now a
 safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
 removed). Register racing a drop of the last seat is tested.
 * Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations, their meetings or
-`seats_taken`. `place` (register), `remove` (drop, under the course lock) and `rotate` (a swap; refuses unbalanced
+`seats_taken`. `place` (register), `remove` (drop, under the shared trade lock) and `rotate` (a swap; refuses unbalanced
 moves or a student listed twice). It knows nothing about HTTP or swap requests: it raises `LedgerError` subclasses,
 which one exception handler in `main.py` maps to 400/404/409, and the drop route cancels swap requests itself.
 Tested directly in `tests/test_ledger.py`. The `verify-seatswap` skill (`.claude/skills/`) drives a real server on a
 throwaway schema to prove features end to end.
-* Docs gap: `docs/HOW_IT_WORKS.md` section 7 still describes the Week 2 two-offering design; multi-party swaps and
-`lock_course` need a write-up (do it with the Week 4 README).
 * Done: timetable clash checking (`docs/HOW_IT_WORKS.md` section 6.5). `slot_meetings` holds the VIT timetable, the
 ledger copies each registration's class times into `registration_meetings`, and a btree_gist exclusion constraint there
 refuses overlaps (`ledger.Clash`, 409). `POST /offerings` checks slot codes. A swap request into a clash gets 409;
@@ -115,7 +112,16 @@ the constraint alone, 22 of 2,031 simultaneous registers for one student deadloc
 Without the constraint, 10 clashing courses registered at once all succeed, so the race test does catch it.
 * Done: the dev database was reloaded with the new schema and the VIT timetable on 2026-12-22. After a later schema change
 it must be reloaded again (drops dev data: confirm with the author first).
-* Next: cross-course trades (see Direction; short design session first), then Week 4.
+* Done: cross-course trades, with theory and lab moving together (`docs/HOW_IT_WORKS.md` section 7; design in
+`docs/superpowers/specs/2026-12-23-cross-course-trades-design.md`). A lab course names its theory course and a lab its
+theory class. `units.py` holds the theory/lab rules; the ledger only moves tuples of offerings. Register takes
+`lab_offering_id` and `repeating` (a repeater takes one part, and trades only for the same part of the same course); a drop
+of either part drops both. A trade into another course makes a new registration id, so a late drop gets a 404.
+* Done: one trade lock for the whole system (`ledger.lock_trades`, an advisory lock keyed per schema): exclusive for
+creating and cancelling requests, shared for drops, not taken by registers. With it patched out, both opposite-request
+tests failed 3 of 3 runs (2 to 6 of 20 requests got 500s).
+* Pending: the dev database still has the schema of 2026-12-22, so the app doesn't work on it until it is reloaded (ask first).
+* Next: Week 4 (Locust with a sniper scenario, README). Measure how many trade requests per second the one lock allows.
 
 ## Working with the author
 

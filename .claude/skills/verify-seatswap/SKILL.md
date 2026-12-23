@@ -68,7 +68,7 @@ commands use when `--run` is omitted. Pass `--run <id>` anyway: it is unambiguou
 Runs are isolated by port and schema, so two can run side by side. When another agent may be running one, always pass
 `--run <id>` and never drive a run you did not launch. `verify.py runs` lists runs (`*` marks the current one).
 
-The server does not reload. After editing `main.py`, `cycles.py`, `db.py`, `ledger.py`, `schema.sql` or
+The server does not reload. After editing `main.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` or
 `seeds/vit_timetable.sql`, clean up and launch again; doctor fails with "code unchanged since launch" until you do.
 
 ## Doctor
@@ -85,7 +85,7 @@ Read-only. Run it first whenever anything looks off. It checks:
   child; launch records the child's pid;
 - `GET /swap-requests/<sentinel id>` returns the sentinel, which proves the server reads this run's schema and not
   `public`;
-- `main.py`, `cycles.py`, `db.py`, `ledger.py`, `schema.sql` and `seeds/vit_timetable.sql` are unchanged since launch.
+- `main.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` and `seeds/vit_timetable.sql` are unchanged since launch.
 
 It prints `OK`/`FAIL` per check and exits 1 if any fails. Do not drive a run that fails doctor; clean it up and relaunch.
 
@@ -122,11 +122,11 @@ Routes (the full contract is at `<base url>/docs` while the run is up):
 | Method and path | Success | Typical refusals |
 |---|---|---|
 | `POST /students` `{reg_no, name}` | 201 | 409 duplicate reg_no, 422 empty or unknown field |
-| `POST /courses` `{code, title}` | 201 | 409 duplicate code |
-| `POST /offerings` `{course_id, faculty_name, slot_code, capacity}` | 201 | 400 unknown course, 409 duplicate |
-| `POST /registrations` `{student_id, offering_id}` | 201 | 409 full / already in course, 400 unknown student or offering |
+| `POST /courses` `{code, title, theory_course_id?}` | 201 | 409 duplicate code or second lab course, 400 bad theory course |
+| `POST /offerings` `{course_id, faculty_name, slot_code, capacity, theory_offering_id?}` | 201 | 400 unknown course, or a lab without its own theory class, 409 duplicate |
+| `POST /registrations` `{student_id, offering_id, lab_offering_id?, repeating?}` | 201 | 409 full / already in course, 400 unknown student or offering, or not a complete unit |
 | `DELETE /registrations/{id}` | 204 | 404 |
-| `POST /swap-requests` `{student_id, from_offering_id, to_offering_id, idempotency_key}` | 201 new, 200 retry | 409, 400, 422 |
+| `POST /swap-requests` `{student_id, from_offering_id, to_offering_id, to_lab_offering_id?, idempotency_key}` | 201 new, 200 retry | 409, 400, 422 |
 | `GET /swap-requests/{id}` | 200 | 404 |
 | `POST /swap-requests/{id}/cancel` | 200 | 404, 409 executed/expired |
 

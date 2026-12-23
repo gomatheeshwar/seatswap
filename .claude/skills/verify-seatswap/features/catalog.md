@@ -18,6 +18,7 @@ allowed.
 - `POST /students` with `{reg_no, name}`.
 - `POST /courses` with `{code, title}`.
 - `POST /offerings` with `{course_id, faculty_name, slot_code, capacity}`.
+- Lab courses and labs also name their theory: see [units-and-trades.md](./units-and-trades.md).
 - The same routes from the "Try it out" forms at `<base url>/docs`.
 
 ## Driving it with verify.py

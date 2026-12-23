@@ -1,6 +1,7 @@
 # Swap requests
 
-A student who holds one offering of a course asks for another offering of the same course. The request waits as
+A student who holds one offering asks for another, of the same course or of another one (theory with lab:
+[units-and-trades.md](./units-and-trades.md)). The request waits as
 `pending` until other pending requests form a cycle with it: two students who want each other's offering (two-way), or
 up to five students around a ring. Then everyone in the cycle moves at once and every request in it becomes `executed`.
 No seat is ever freed, so swaps work between full offerings and outsiders can't take a seat. Retrying a request with the
@@ -13,8 +14,8 @@ same idempotency key never applies it twice.
 - `swap-retry` returns the stored request (200) for a repeat with the same key and body, and moves nobody.
 - `swap-key-reuse` refuses the same key with a different body (409).
 - `swap-three-way` executes a cycle of three requests between three full offerings.
-- `swap-validation` refuses: not holding from_offering (409), to_offering unknown (400) or in another course (400),
-  from = to (422), a second pending request from the same offering (409).
+- `swap-validation` refuses: not holding from_offering (409), to_offering unknown (400), from = to (422), a second pending
+  request from the same offering (409), a course the student already holds (409).
 
 ## How to get to it (user POV)
 
@@ -43,12 +44,14 @@ Preconditions:
     → `409`, `Student is not registered in from_offering`;
   - `verify.py call POST /swap-requests student_id:=<ravi> from_offering_id:=<y> to_offering_id:=999999 idempotency_key=r-0 --label swap-validation-unknown-to`
     → `400`, `to_offering does not exist`;
-  - `verify.py call POST /swap-requests student_id:=<ravi> from_offering_id:=<y> to_offering_id:=<w> idempotency_key=r-0 --label swap-validation-other-course`
-    → `400`, `to_offering is in a different course`;
   - `verify.py call POST /swap-requests student_id:=<ravi> from_offering_id:=<y> to_offering_id:=<y> idempotency_key=r-0 --label swap-validation-same`
     → `422`;
   - `verify.py call POST /swap-requests student_id:=<asha> from_offering_id:=<x> to_offering_id:=<z> idempotency_key=asha-x --label swap-validation-second-pending`
-    → `409`, `Student already has a pending swap request from this offering`.
+    → `409`, `Student already has a pending swap request from this offering`;
+  - register Meera in `<w>` (`HTTP 201`), then
+    `verify.py call POST /swap-requests student_id:=<ravi> from_offering_id:=<y> to_offering_id:=<w> idempotency_key=r-0 --label swap-other-course`
+    is accepted (`201`, `pending`). Cancel it with `verify.py call POST /swap-requests/<its id>/cancel`, or it blocks Ravi's
+    next request from `<y>`.
 - **Two-way.** Run
   `verify.py call POST /swap-requests student_id:=<ravi> from_offering_id:=<y> to_offering_id:=<x> idempotency_key=ravi-1 --label swap-two-way-ravi-closes`.
   `HTTP 201`, `status` `executed`. Then `verify.py call GET /swap-requests/<asha-1> --label swap-two-way-asha-status`:
