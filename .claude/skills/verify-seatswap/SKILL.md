@@ -122,7 +122,7 @@ Routes (the full contract is at `<base url>/docs` while the run is up):
 | Method and path | Success | Typical refusals |
 |---|---|---|
 | `POST /students` `{reg_no, name}` | 201 | 409 duplicate reg_no, 422 empty or unknown field |
-| `POST /courses` `{code, title, theory_course_id?}` | 201 | 409 duplicate code or second lab course, 400 bad theory course |
+| `POST /courses` `{code, title, theory_course_id?}` | 201 | 409 duplicate code, or a theory course that already has a lab course or students, 400 bad theory course |
 | `POST /offerings` `{course_id, faculty_name, slot_code, capacity, theory_offering_id?}` | 201 | 400 unknown course, or a lab without its own theory class, 409 duplicate |
 | `POST /registrations` `{student_id, offering_id, lab_offering_id?, repeating?}` | 201 | 409 full / already in course, 400 unknown student or offering, or not a complete unit |
 | `DELETE /registrations/{id}` | 204 | 404 |

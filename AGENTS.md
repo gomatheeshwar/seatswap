@@ -69,10 +69,10 @@ As of 2026-12-23 (Weeks 1, 2 and 3 done, plus the registration ledger, timetable
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
 savepoint, so a failed insert gives the seat back. Drop takes the shared trade lock, so no trade can move the
 registration meanwhile, then deletes it and gives the seat back.
-* Done: 239 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 243 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
-foreign-key errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives (400).
+other constraint errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives.
 * Done: concurrency tests (`tests/test_concurrency.py`). Each request gets its own connection on committed data in a
 throwaway `seatswap_concurrency` schema. 50 threads race to register (checked against a deliberately broken version,
 which it caught). 20 threads drop the same registration, with the timing forced by holding the offering's row lock;
@@ -94,8 +94,8 @@ gave the seat back to the wrong offering (wrong counts, so overbooking became po
 * Done: `POST /swap-requests/{id}/cancel` (pending -> cancelled; a repeat cancel returns the same answer; executed or
 expired -> 409). It takes the trade lock, like creating a request, before reading the request.
 Without the lock, the cancel-vs-swap race test failed 3 of 5 runs (500s, and a student told "cancelled" who had been
-moved). A drop cancels the student's pending requests from that offering in the same transaction, so expiry is now a
-safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
+moved). A drop cancels the student's pending requests from that offering in the same transaction, so for dropped
+units expiry is only a safety net. A failure mid-swap is tested to roll every move back (forced with monkeypatch; fails if the transaction is
 removed). Register racing a drop of the last seat is tested.
 * Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations, their meetings or
 `seats_taken`. `place` (register), `remove` (drop, under the shared trade lock) and `rotate` (a swap; refuses unbalanced
@@ -106,8 +106,8 @@ throwaway schema to prove features end to end.
 * Done: timetable clash checking (`docs/HOW_IT_WORKS.md` section 6.5). `slot_meetings` holds the VIT timetable, the
 ledger copies each registration's class times into `registration_meetings`, and a btree_gist exclusion constraint there
 refuses overlaps (`ledger.Clash`, 409). `POST /offerings` checks slot codes. A swap request into a clash gets 409;
-`usable_requests` expires pending requests that clash since; a clash that appears mid-swap moves nobody and leaves the
-new request pending. `place` and `rotate` also lock the student rows, lowest id first, after the offering locks: with
+`usable_requests` expires pending requests that clash since; a clash that appears mid-swap moves nobody, and the search
+runs again without that request. `place` and `rotate` also lock the student rows, lowest id first, after the offering locks: with
 the constraint alone, 22 of 2,031 simultaneous registers for one student deadlocked (500); with the lock, 0 of 4,000.
 Without the constraint, 10 clashing courses registered at once all succeed, so the race test does catch it.
 * Done: the dev database was reloaded with the new schema and the VIT timetable on 2026-12-22. After a later schema change
@@ -120,6 +120,8 @@ of either part drops both. A trade into another course makes a new registration 
 * Done: one trade lock for the whole system (`ledger.lock_trades`, an advisory lock keyed per schema): exclusive for
 creating and cancelling requests, shared for drops, not taken by registers. With it patched out, both opposite-request
 tests failed 3 of 3 runs (2 to 6 of 20 requests got 500s).
+* Fixed in review: a move refused mid-swap used to end the search, so two requests that complete each other could both stay
+pending for good; and a lab course added after students held the theory left them with half a course (now 409).
 * Pending: the dev database still has the schema of 2026-12-22, so the app doesn't work on it until it is reloaded (ask first).
 * Next: Week 4 (Locust with a sniper scenario, README). Measure how many trade requests per second the one lock allows.
 

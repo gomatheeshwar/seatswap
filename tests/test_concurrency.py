@@ -15,6 +15,7 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
+import ledger
 from db import get_connection, load_schema
 from main import app, get_db
 
@@ -949,3 +950,42 @@ def test_registers_drops_and_trades_mixed(committed_db, attempt):
     assert counts_match(db)
     assert no_clashes(db)
     assert whole_units(db, repeaters)
+
+
+@pytest.mark.parametrize("taken", ["a clashing class", "the wanted course"])
+def test_another_circle_is_used_if_the_first_one_fails(committed_db, taken):
+    """Asha and Ben both want Ravi's seat, and Asha asked first. While Ravi asks for theirs, Asha is
+    registering for something that makes her trade impossible. Ravi must get Ben's seat instead: he and
+    Ben complete each other, and no later request would ever look at the two of them again.
+
+    Forced timing: Asha's register isn't committed yet, so the search can't see it and picks her. The
+    trade then waits for her row, and finds out when the register commits.
+    """
+    db = committed_db
+    x = add_slot_offering(db, "CSE101", "A1", capacity=2)
+    y = add_slot_offering(db, "MAT101", "B1")
+    if taken == "a clashing class":
+        other = add_slot_offering(db, "PHY101", "L7+L8")
+    else:
+        other = add_slot_offering(db, "MAT101", "C1", faculty_name="Dr. Iyer")
+    asha, ben, ravi = add_students(db, 3)
+    db.commit()
+    register_all([asha, ben], x)
+    register_all([ravi], y)
+    setup = TestClient(app)
+    asha_request = setup.post("/swap-requests", json=trade_body(asha, x, y)).json()["id"]
+    ben_request = setup.post("/swap-requests", json=trade_body(ben, x, y)).json()["id"]
+
+    with ThreadPoolExecutor(max_workers=1) as pool, get_connection() as registering:
+        registering.execute("SET search_path TO seatswap_concurrency")
+        ledger.place(registering, asha, (other,))
+        client = TestClient(app, raise_server_exceptions=False)
+        trade = pool.submit(client.post, "/swap-requests", json=trade_body(ravi, y, x))
+        wait_until_blocked(db, 1)
+        registering.commit()
+        assert trade.result().json()["status"] == "executed"
+
+    status = dict(db.execute("SELECT id, status FROM swap_requests").fetchall())
+    assert (status[asha_request], status[ben_request]) == ("expired", "executed")
+    assert held_offerings(db, asha) == {x, other}
+    assert (held_offerings(db, ben), held_offerings(db, ravi)) == ({y}, {x})

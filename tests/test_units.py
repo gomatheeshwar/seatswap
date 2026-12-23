@@ -320,3 +320,44 @@ def test_repeater_drop(client, db, student_id, bcse303):
 
     assert held(db, student_id) == set()
     assert seats(db, bcse303.theory, bcse303.lab_p) == [1, 1]  # Ravi's
+
+
+# ---------- a lab course added too late ----------
+
+
+def test_lab_course_is_refused_once_students_hold_the_theory(client, student_id):
+    """They couldn't add the lab without dropping the theory, and a trade would pass on half a course."""
+    theory_course = created(post_course(client, "PHY101L"))
+    theory = created(post_offering(client, theory_course, "Dr. B", "C1"))
+    registration = created(register(client, student_id, theory))
+    refusal = 409, "Students already hold or want a class of that theory course"
+
+    refused(post_course(client, "PHY101P", theory_course), *refusal)
+
+    assert client.delete(f"/registrations/{registration}").status_code == 204
+    created(post_course(client, "PHY101P", theory_course))
+
+
+def test_lab_course_is_refused_while_a_request_wants_the_theory(client, student_id):
+    theory_course = created(post_course(client, "PHY101L"))
+    theory = created(post_offering(client, theory_course, "Dr. B", "C1"))
+    held_class = created(
+        post_offering(client, created(post_course(client, "BENG102P")), "Dr. E", "D1")
+    )
+    created(register(client, student_id, held_class))
+    body = {
+        "student_id": student_id,
+        "from_offering_id": held_class,
+        "to_offering_id": theory,
+        "idempotency_key": "wants-theory",
+    }
+    request = created(client.post("/swap-requests", json=body))
+
+    refused(
+        post_course(client, "PHY101P", theory_course),
+        409,
+        "Students already hold or want a class of that theory course",
+    )
+
+    assert client.post(f"/swap-requests/{request}/cancel").status_code == 200
+    created(post_course(client, "PHY101P", theory_course))

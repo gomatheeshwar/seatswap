@@ -576,8 +576,8 @@ crash into a proper answer.
 2. **When looking for a cycle.** `usable_requests` expires pending requests that clash with something the student
    registered for since asking, so the search never builds a cycle on them.
 3. **When moving.** A student can still register a clashing course between points 2 and 3, because registering doesn't
-   take the trade lock. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the new request is saved
-   as `pending`.
+   take the trade lock. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the search runs
+   again without that student's request.
 
 **How it is tested.** One student registers for 10 clashing courses at once: exactly one succeeds. With the
 constraint removed on purpose, all 10 succeed, so the test does catch the bug. Another test races 10 swaps against
@@ -725,8 +725,10 @@ drop sent just before the trade could arrive just after it and delete the class 
 drop gets a `404`.
 
 Between steps 5 and 7 a student can still register for some other class, because registering doesn't take the trade
-lock. If that makes a move impossible, the database refuses it (section 6.5), `rotate` undoes the whole circle, and the
-new request stays `pending`.
+lock. If that makes a move impossible, the database refuses it (section 6.5) and `rotate` undoes the whole circle. Then
+steps 5 to 7 run again: the request that can't run is expired, and another circle may work. Stopping at the first failure
+was a real bug, found in review: if Ben wanted the same seat as the student who failed, he and the new request completed each
+other, but both stayed `pending`, and no later search would ever have looked at the two of them again.
 
 ### 7.6 The trade lock
 
@@ -808,6 +810,7 @@ The most important concurrency tests for trades:
 | `test_opposite_cross_course_requests_never_miss_each_other` | 10 students go (theory, lab) → another course and 10 the reverse, all at once and all full. All 20 execute. |
 | `test_outsiders_cannot_take_a_seat_during_a_cross_course_trade` | 28 outsiders try for the theory, the lab, both, or the other course during a trade. All get `409`. |
 | `test_drop_waiting_while_a_trade_moves_the_student_to_another_course` | A late drop gets `404` and the traded seat is kept. |
+| `test_another_circle_is_used_if_the_first_one_fails` | One student's move becomes impossible at the last moment; the next student in line gets the trade instead. |
 | `test_dropping_theory_and_lab_at_once` | Two drops of one unit: one `204`, one `404`, each seat back once. |
 | `test_registers_drops_and_trades_mixed` | 40 mixed requests on 10 students: no 500s, right seat counts, no clashes, nobody with half a course. |
 
@@ -837,7 +840,7 @@ in the same transaction. Those requests could never run anyway.
 
 ## 8. The tests
 
-Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 239 tests in 10
+Run them with `/run-tests` in Claude Code, or `.venv\Scripts\python.exe -m pytest -v`. There are 243 tests in 10
 files. The full run takes a few minutes, mostly the concurrency tests.
 
 ### 8.1 `tests/conftest.py`: shared setup
@@ -1072,15 +1075,14 @@ Know these. An interviewer will respect you for naming them yourself.
    by design.
 
 6. **Fixed: slot clashes weren't detected.** Registers and swaps that would give a student two classes at the same
-   time are now refused (section 6.5). One limit is left: if a student takes a clashing class, or the wanted course, in the
-   instant between finding a circle and moving its students, the new request stays `pending` even if another circle would
-   have worked. It can still be used when a later request completes a circle with it.
+   time are now refused (section 6.5).
 
 7. **Trades run one at a time.** One lock for the whole system is simple to prove correct, but it limits the number of trade
    requests per second. Week 4 measures the limit.
 
-8. **A lab course should be created before anyone registers for its theory.** If it is added later, students who hold only the
-   theory look like repeaters.
+8. **A lab course must be created before anyone registers for its theory.** Otherwise those students would hold half a course
+   and couldn't add the lab. `POST /courses` refuses it (`409`) if anyone holds or has asked for a class of the theory. One
+   gap is left: a register running at the very same moment as that request can still slip through.
 
 ---
 

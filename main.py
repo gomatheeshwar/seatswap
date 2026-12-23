@@ -192,7 +192,8 @@ def create_student(student: StudentCreate, conn: DbConn) -> Student:
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
-            "description": "Course code already exists, or the theory course already has a lab course",
+            "description": "Course code already exists, or the theory course already has a lab course "
+            "or students",
         },
     },
 )
@@ -209,6 +210,23 @@ def create_course(course: CourseCreate, conn: DbConn) -> Course:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="A lab course can't have a lab of its own",
+            )
+        # Those students would be left with half a course, and couldn't add the lab without dropping
+        # the theory. So a lab course has to be entered before registration for the theory starts.
+        in_use = conn.execute(
+            """
+            SELECT EXISTS (SELECT FROM registrations WHERE course_id = %(theory)s)
+                OR EXISTS (
+                    SELECT FROM swap_requests AS s JOIN offerings AS o ON o.id = s.to_offering_id
+                    WHERE s.status = 'pending' AND o.course_id = %(theory)s
+                )
+            """,
+            {"theory": course.theory_course_id},
+        ).fetchone()[0]
+        if in_use:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Students already hold or want a class of that theory course",
             )
 
     try:
@@ -666,22 +684,27 @@ def execute_cycle(conn: psycopg.Connection, new: SwapEdge) -> None:
     happened. The caller must hold the trade lock.
     """
     pending = usable_requests(conn)
-    if new not in pending:
-        return  # expired: the student registered for something in its way just after it was checked
+    while True:
+        if new not in pending:
+            return  # expired: the student registered for something in its way just after it was checked
+        cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
+        if cycle is None:
+            return
 
-    cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
-    if cycle is None:
-        return
-
-    # The swap itself. A cycle is balanced (every offering in it loses one student and gains one),
-    # so the ledger accepts it and no seat is ever free for a student outside the cycle to take.
-    try:
-        ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
-    except (ledger.Clash, ledger.AlreadyInCourse):
-        # The trade lock doesn't stop a student registering for a course, so one of them took a
-        # clashing class, or the wanted course, after usable_requests looked. Nobody moved. The new
-        # request waits as pending, and the next search expires the one that can't run.
-        return
+        # The swap itself. A cycle is balanced (every offering in it loses one student and gains one),
+        # so the ledger accepts it and no seat is ever free for a student outside the cycle to take.
+        try:
+            ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
+            break
+        except (ledger.Clash, ledger.AlreadyInCourse):
+            # The trade lock doesn't stop a student registering for a course, so one of them took a
+            # clashing class, or the wanted course, after usable_requests looked. Nobody moved. Look
+            # again without the request that can't run: another cycle may work, and if we gave up
+            # here, two requests that complete each other could both stay pending for good.
+            still_usable = usable_requests(conn)
+            if len(still_usable) >= len(pending):
+                return  # can't happen: what refused the move is committed, so its request expires
+            pending = still_usable
 
     request_ids = [edge.request_id for edge in cycle]
     marked = conn.execute(
