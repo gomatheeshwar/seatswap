@@ -560,7 +560,8 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
 ):
     """Asha registers the lab after the search has picked her request but before anyone moves.
 
-    The database refuses her move, so nobody moves, and Ravi's request is saved as pending.
+    The database refuses her move, so nobody moves. There is no other cycle, so Ravi's request is saved
+    as pending.
     """
     x, y, lab, asha, ravi = two_slots
     asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
@@ -568,7 +569,8 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
 
     def find_cycle_then_register(*args, **kwargs):
         cycle = real_find_cycle(*args, **kwargs)
-        ledger.place(db, asha, (lab,))
+        if lab not in held_offerings(db, asha):  # the search runs again after the move is refused
+            ledger.place(db, asha, (lab,))
         return cycle
 
     with monkeypatch.context() as patch:
@@ -578,7 +580,7 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
     assert response.status_code == 201
     assert response.json()["status"] == "pending"
     assert status_of(client, response.json()["id"]) == "pending"
-    assert status_of(client, asha_request["id"]) == "pending"  # the next search expires it
+    assert status_of(client, asha_request["id"]) == "expired"  # by the second search
     assert held_offerings(db, asha) == {x, lab}
     assert held_offerings(db, ravi) == {y}
     assert (seats(db, x), seats(db, y)) == (1, 1)
@@ -1029,14 +1031,15 @@ def test_taking_the_wanted_course_just_before_the_moves_leaves_the_request_pendi
 
     def find_cycle_then_register(*args, **kwargs):
         cycle = real_find_cycle(*args, **kwargs)
-        ledger.place(db, asha, (m2,))
+        if m2 not in held_offerings(db, asha):  # the search runs again after the move is refused
+            ledger.place(db, asha, (m2,))
         return cycle
 
     monkeypatch.setattr(main, "find_cycle", find_cycle_then_register)
     response = asked(client, ravi, m, x)
 
     assert response["status"] == "pending"
-    assert status_of(client, asha_request["id"]) == "pending"
+    assert status_of(client, asha_request["id"]) == "expired"
     assert (held_offerings(db, asha), held_offerings(db, ravi)) == ({x, m2}, {m})
 
 
