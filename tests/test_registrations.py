@@ -72,6 +72,7 @@ def test_register_takes_a_seat(client, db, student_id, course_id):
         "student_id": student_id,
         "offering_id": offering_id,
         "course_id": course_id,
+        "lab": None,
     }
     assert seats_taken(db, offering_id) == 1
 

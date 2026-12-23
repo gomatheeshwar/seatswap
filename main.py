@@ -8,6 +8,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import ledger
+import units
 from cycles import SwapEdge, find_cycle
 from db import get_connection
 
@@ -29,6 +30,12 @@ async def ledger_error(request: Request, error: ledger.LedgerError) -> JSONRespo
     # The request's transaction has already rolled back: FastAPI passes the error through
     # get_db before it reaches this handler.
     return JSONResponse(status_code=LEDGER_ERROR_STATUS[type(error)], content={"detail": str(error)})
+
+
+@app.exception_handler(units.UnitError)
+async def unit_error(request: Request, error: units.UnitError) -> JSONResponse:
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(error)})
+
 
 # The most students one swap may involve. It bounds how far the cycle search looks, so each
 # request stays fast however many are pending; a longer cycle is simply left pending.
@@ -93,11 +100,22 @@ class Offering(OfferingCreate):
 class RegistrationCreate(InputModel):
     student_id: int = Field(gt=0)
     offering_id: int = Field(gt=0)
+    lab_offering_id: int | None = Field(default=None, gt=0)  # needed if the course has a lab
+    repeating: bool = False  # passed one part and failed the other: take only offering_id
 
 
-class Registration(RegistrationCreate):
+class LabRegistration(BaseModel):
     id: int
+    offering_id: int
     course_id: int
+
+
+class Registration(BaseModel):
+    id: int
+    student_id: int
+    offering_id: int
+    course_id: int
+    lab: LabRegistration | None
 
 
 class SwapRequestCreate(InputModel):
@@ -346,7 +364,7 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
     responses={
         status.HTTP_400_BAD_REQUEST: {
             "model": ErrorResponse,
-            "description": "Student or offering does not exist",
+            "description": "Student or offering does not exist, or theory and lab don't go together",
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
@@ -355,9 +373,34 @@ def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
     },
 )
 def create_registration(registration: RegistrationCreate, conn: DbConn) -> Registration:
-    [placed] = ledger.place(conn, registration.student_id, (registration.offering_id,))
+    unit = units.chosen_unit(
+        conn, registration.offering_id, registration.lab_offering_id, repeating=registration.repeating
+    )
+    with conn.transaction():
+        first, *labs = ledger.place(conn, registration.student_id, unit)
+        # Checked after place, which keeps the student locked until this transaction ends: of two
+        # requests for the two parts at the same moment, the second one sees what the first one took.
+        if registration.repeating and units.holds_other_part(
+            conn, registration.student_id, registration.offering_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Student already holds the other part of this course",
+            )
+
+    lab = None
+    if labs:
+        lab = LabRegistration(
+            id=labs[0].registration_id,
+            offering_id=labs[0].offering_id,
+            course_id=labs[0].course_id,
+        )
     return Registration(
-        id=placed.registration_id, course_id=placed.course_id, **registration.model_dump()
+        id=first.registration_id,
+        student_id=registration.student_id,
+        offering_id=first.offering_id,
+        course_id=first.course_id,
+        lab=lab,
     )
 
 
@@ -375,14 +418,28 @@ def drop_registration(registration_id: int, conn: DbConn) -> None:
     # Shared with other drops, but no trade can run until this transaction commits: so the
     # registration can't move, and none of the student's requests can be in use.
     ledger.lock_trades(conn, shared=True)
-    [removed] = ledger.remove(conn, [registration_id])
-    # The student's requests to give up this offering can never run now.
+    row = conn.execute(
+        "SELECT student_id, offering_id FROM registrations WHERE id = %s", (registration_id,)
+    ).fetchone()
+    unit = row and units.held_unit(conn, *row)
+    if not unit:
+        raise ledger.RegistrationNotFound("Registration does not exist")
+    student_id = row[0]
+
+    # Theory and lab are dropped together, whichever one was named. registration_id is always in the
+    # list, so if another drop of the unit gets there first, remove() refuses instead of finding nothing.
+    ids = conn.execute(
+        "SELECT id FROM registrations WHERE student_id = %s AND offering_id = ANY(%s)",
+        (student_id, list(unit)),
+    ).fetchall()
+    ledger.remove(conn, [registration_id, *(id for (id,) in ids)])
+    # The student's requests to give up this unit can never run now.
     conn.execute(
         """
         UPDATE swap_requests SET status = 'cancelled', updated_at = now()
-        WHERE student_id = %s AND from_offering_id = %s AND status = 'pending'
+        WHERE student_id = %s AND from_offering_id = ANY(%s) AND status = 'pending'
         """,
-        (removed.student_id, removed.offering_id),
+        (student_id, list(unit)),
     )
 
 
