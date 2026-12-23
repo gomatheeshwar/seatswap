@@ -32,6 +32,7 @@ def test_create_offering(client, db, course_id):
         "slot_code": "A1",
         "capacity": 60,
         "seats_taken": 0,
+        "theory_offering_id": None,
     }
 
 
@@ -65,8 +66,6 @@ def test_unknown_course_is_rejected(client, db):
 
     assert response.status_code == 400
     assert response.json() == {"detail": "Course ID does not exist"}
-    # This query only works if the savepoint rolled back the failed INSERT.
-    # Without it, Postgres would refuse every query in this transaction.
     assert db.execute("SELECT count(*) FROM offerings").fetchone() == (0,)
 
 

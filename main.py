@@ -53,6 +53,7 @@ class Student(StudentCreate):
 class CourseCreate(InputModel):
     code: str
     title: str
+    theory_course_id: int | None = Field(default=None, gt=0)  # only on a lab course
 
 
 class Course(CourseCreate):
@@ -70,6 +71,7 @@ class OfferingCreate(InputModel):
     faculty_name: str
     slot_code: str
     capacity: int = Field(ge=0)
+    theory_offering_id: int | None = Field(default=None, gt=0)  # only on a lab: its theory class
 
     @field_validator("slot_code")
     @classmethod
@@ -163,22 +165,48 @@ def create_student(student: StudentCreate, conn: DbConn) -> Student:
     "/courses",
     status_code=status.HTTP_201_CREATED,
     responses={
+        status.HTTP_400_BAD_REQUEST: {
+            "model": ErrorResponse,
+            "description": "Theory course does not exist, or is itself a lab course",
+        },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
-            "description": "Course code already exists",
-        }
+            "description": "Course code already exists, or the theory course already has a lab course",
+        },
     },
 )
 def create_course(course: CourseCreate, conn: DbConn) -> Course:
-    row = conn.execute(
-        """
-        INSERT INTO courses (code, title)
-        VALUES (%s, %s)
-        ON CONFLICT (code) DO NOTHING
-        RETURNING id
-        """,
-        (course.code, course.title),
-    ).fetchone()
+    if course.theory_course_id is not None:
+        theory = conn.execute(
+            "SELECT theory_course_id FROM courses WHERE id = %s", (course.theory_course_id,)
+        ).fetchone()
+        if theory is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Theory course does not exist"
+            )
+        if theory[0] is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A lab course can't have a lab of its own",
+            )
+
+    try:
+        # Savepoint: if the INSERT fails, undo only this block and keep the connection usable.
+        with conn.transaction():
+            row = conn.execute(
+                """
+                INSERT INTO courses (code, title, theory_course_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (code) DO NOTHING
+                RETURNING id
+                """,
+                (course.code, course.title, course.theory_course_id),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        # A duplicate code does nothing instead of failing, so this is UNIQUE (theory_course_id).
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="That course already has a lab course"
+        ) from None
 
     if row is None:
         raise HTTPException(
@@ -221,13 +249,60 @@ def check_slots(conn: psycopg.Connection, slots: list[str]) -> None:
         )
 
 
+def theory_course_for(conn: psycopg.Connection, offering: OfferingCreate) -> int | None:
+    """The theory course of the new offering's course, or None if that isn't a lab course.
+
+    400 if the course is unknown, or the offering's link to a theory class is missing, wrong or
+    unwanted. (Links are set when a course or offering is created and never change, so nothing
+    checked here can be out of date by the time the offering is inserted.)
+    """
+
+    def refuse(detail: str) -> HTTPException:
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    course = conn.execute(
+        "SELECT theory_course_id FROM courses WHERE id = %s", (offering.course_id,)
+    ).fetchone()
+    if course is None:
+        raise refuse("Course ID does not exist")
+    theory_course_id = course[0]
+
+    if theory_course_id is None:
+        if offering.theory_offering_id is not None:
+            raise refuse("Only a lab can have a theory class")
+        return None
+    if offering.theory_offering_id is None:
+        raise refuse("A lab must name its theory class")
+
+    in_theory_course = conn.execute(
+        "SELECT 1 FROM offerings WHERE id = %s AND course_id = %s",
+        (offering.theory_offering_id, theory_course_id),
+    ).fetchone()
+    if in_theory_course is None:
+        raise refuse("Theory class is not in this lab's theory course")
+
+    overlap = conn.execute(
+        """
+        SELECT 1 FROM slot_meetings AS lab
+        JOIN offering_meetings AS theory ON theory.minutes && lab.minutes
+        WHERE lab.slot = ANY(%s) AND theory.offering_id = %s
+        LIMIT 1
+        """,
+        (offering.slot_code.split("+"), offering.theory_offering_id),
+    ).fetchone()
+    if overlap is not None:
+        raise refuse("Lab overlaps its theory class")  # nobody could register for the pair
+    return theory_course_id
+
+
 @app.post(
     "/offerings",
     status_code=status.HTTP_201_CREATED,
     responses={
         status.HTTP_400_BAD_REQUEST: {
             "model": ErrorResponse,
-            "description": "Course ID does not exist, or a slot is unknown or overlaps another slot",
+            "description": "Course ID does not exist, a slot is unknown or overlaps another slot, "
+            "or a lab's theory class is missing, wrong or overlaps the lab",
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
@@ -237,29 +312,24 @@ def check_slots(conn: psycopg.Connection, slots: list[str]) -> None:
 )
 def create_offering(offering: OfferingCreate, conn: DbConn) -> Offering:
     check_slots(conn, offering.slot_code.split("+"))
-    try:
-        # Savepoint: if the INSERT fails, undo only this block and keep the connection usable.
-        with conn.transaction():
-            row = conn.execute(
-                """
-                INSERT INTO offerings (course_id, faculty_name, slot_code, capacity)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (course_id, faculty_name, slot_code) DO NOTHING
-                RETURNING id, seats_taken
-                """,
-                (
-                    offering.course_id,
-                    offering.faculty_name,
-                    offering.slot_code,
-                    offering.capacity,
-                ),
-            ).fetchone()
-    except psycopg.errors.ForeignKeyViolation:
-        # The database refused course_id because no course has that id.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Course ID does not exist",
-        ) from None
+    theory_course_id = theory_course_for(conn, offering)
+    row = conn.execute(
+        """
+        INSERT INTO offerings
+            (course_id, faculty_name, slot_code, capacity, theory_course_id, theory_offering_id)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (course_id, faculty_name, slot_code) DO NOTHING
+        RETURNING id, seats_taken
+        """,
+        (
+            offering.course_id,
+            offering.faculty_name,
+            offering.slot_code,
+            offering.capacity,
+            theory_course_id,
+            offering.theory_offering_id,
+        ),
+    ).fetchone()
 
     if row is None:
         raise HTTPException(
