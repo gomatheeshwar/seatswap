@@ -521,7 +521,9 @@ def create_swap_request(
             # A request with the same key but other offerings was saved since our lookup.
             return replay(swap_request_by_key(conn, swap.idempotency_key), swap, response)
 
-        new_edge = SwapEdge(row[0], swap.from_offering_id, swap.to_offering_id)
+        new_edge = SwapEdge(
+            row[0], swap.student_id, (swap.from_offering_id,), (swap.to_offering_id,)
+        )
         execute_cycle(conn, course_id=held[0], new=new_edge)
         return swap_request_by_id(conn, new_edge.request_id)
 
@@ -577,9 +579,11 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> No
     happened. The caller must hold the locks on every offering of the course.
     """
     rows = usable_requests(conn, course_id)
-    student_of = {request_id: student_id for request_id, student_id, _, _ in rows}
-    pending = [SwapEdge(request_id, from_id, to_id) for request_id, _, from_id, to_id in rows]
-    if new.request_id not in student_of:
+    pending = [
+        SwapEdge(request_id, student_id, (from_id,), (to_id,))
+        for request_id, student_id, from_id, to_id in rows
+    ]
+    if new not in pending:
         return  # expired: the student took a clashing class just after the request was checked
 
     cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
@@ -591,7 +595,7 @@ def execute_cycle(conn: psycopg.Connection, course_id: int, new: SwapEdge) -> No
     try:
         ledger.rotate(
             conn,
-            [(student_of[edge.request_id], edge.from_offering, edge.to_offering) for edge in cycle],
+            [(edge.student_id, edge.from_unit[0], edge.to_unit[0]) for edge in cycle],
         )
     except ledger.Clash:
         # The course locks don't stop a student registering in another course, so one of them took a

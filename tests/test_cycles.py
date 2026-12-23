@@ -1,5 +1,10 @@
 """Unit tests for the cycle search. Plain Python: no database, no API."""
 
+import time
+from collections import Counter
+from itertools import permutations
+from random import Random
+
 import pytest
 
 from cycles import SwapEdge, find_cycle
@@ -8,8 +13,9 @@ from cycles import SwapEdge, find_cycle
 X, Y, Z, W, V, U = 1, 2, 3, 4, 5, 6
 
 
-def edge(request_id, from_offering, to_offering):
-    return SwapEdge(request_id, from_offering, to_offering)
+def edge(request_id, a, b, student=None):
+    """A request to trade offering a for b. Each request has its own student unless one is given."""
+    return SwapEdge(request_id, request_id if student is None else student, (a,), (b,))
 
 
 NEW = edge(100, X, Y)  # the request that just arrived: X -> Y
@@ -111,7 +117,77 @@ def test_every_offering_loses_one_student_and_gains_one():
 
     cycle = find_cycle(NEW, pending)
 
-    leaving = sorted(e.from_offering for e in cycle)
-    arriving = sorted(e.to_offering for e in cycle)
+    leaving = sorted(e.from_unit for e in cycle)
+    arriving = sorted(e.to_unit for e in cycle)
     assert leaving == arriving
     assert len(set(leaving)) == len(cycle)  # no offering appears twice
+
+
+# ---------- no student twice ----------
+
+
+def test_a_student_is_never_in_a_circle_twice():
+    pending = [edge(1, Y, Z, student=7), edge(2, Z, X, student=7)]
+    assert find_cycle(NEW, pending) is None
+
+
+def test_the_new_requests_student_is_not_used_again():
+    assert find_cycle(edge(100, X, Y, student=7), [edge(1, Y, X, student=7)]) is None
+
+
+def test_a_repeated_student_does_not_hide_a_longer_circle():
+    # Y->Z->X needs student 7 twice; Y->W->V->X is longer but valid.
+    pending = [edge(1, Y, Z, student=7), edge(2, Z, X, student=7), edge(3, Y, W), edge(4, W, V), edge(5, V, X)]
+    assert ids(find_cycle(NEW, pending)) == [100, 3, 4, 5]
+
+
+def test_a_younger_parallel_request_is_used_if_the_oldest_repeats_a_student():
+    pending = [edge(1, Y, Z, student=7), edge(2, Y, Z), edge(3, Z, X, student=7)]
+    assert ids(find_cycle(NEW, pending)) == [100, 2, 3]
+
+
+def test_theory_with_another_lab_is_another_unit():
+    new = SwapEdge(100, 100, (1, 2), (5,))
+    assert find_cycle(new, [SwapEdge(1, 1, (5,), (1, 3))]) is None
+
+
+def test_many_parallel_requests_stay_fast():
+    """Student 7 is needed for both the first and the last step, so all 200 x 200 paths between are dead ends."""
+    pending = [edge(1, Y, Z, student=7), edge(2, V, X, student=7)]
+    pending += [edge(1000 + n, Z, W) for n in range(200)] + [edge(2000 + n, W, V) for n in range(200)]
+    started = time.perf_counter()
+    assert find_cycle(NEW, pending) is None
+    assert time.perf_counter() - started < 1
+
+
+def brute_force(new, pending, max_length):
+    """The length of the shortest valid circle, by trying every ordered choice of requests."""
+    others = [e for e in pending if e.request_id != new.request_id]
+    for size in range(1, max_length):
+        for rest in permutations(others, size):
+            circle = [new, *rest]
+            joined = all(a.to_unit == b.from_unit for a, b in zip(circle, [*rest, new]))
+            if joined and len({e.student_id for e in circle}) == len(circle):
+                return size + 1
+    return None
+
+
+def test_matches_brute_force_on_random_requests():
+    """Small random graphs with few students, so repeated students get in the way often."""
+    random = Random(1)
+    lengths = Counter()
+    for _ in range(400):
+        pending = [
+            edge(n, *random.sample((X, Y, Z, W), 2), student=random.randrange(5)) for n in range(7)
+        ]
+        new = edge(100, X, Y, student=random.randrange(5))
+        expected = brute_force(new, pending, max_length=4)
+        circle = find_cycle(new, pending, max_length=4)
+
+        assert (None if circle is None else len(circle)) == expected
+        if circle:
+            assert circle[0] == new
+            assert all(a.to_unit == b.from_unit for a, b in zip(circle, circle[1:] + circle[:1]))
+            assert len({e.student_id for e in circle}) == len(circle)
+        lengths[expected] += 1
+    assert set(lengths) == {None, 2, 3, 4}  # the random graphs really cover every case
