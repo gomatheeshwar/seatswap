@@ -7,7 +7,7 @@ def test_create_course(client, db):
     row = db.execute("SELECT id, code, title FROM courses").fetchone()
     assert row is not None
     assert row[1:] == ("CS101", "Beginner's Python")
-    assert response.json() == {"id": row[0], "code": "CS101", "title": "Beginner's Python"}
+    assert response.json() == {"id": row[0], "code": "CS101", "title": "Beginner's Python", "theory_course_id": None}
 
 
 def test_duplicate_course(client, db):

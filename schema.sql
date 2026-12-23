@@ -11,7 +11,11 @@ CREATE TABLE students (
 CREATE TABLE courses (
     id        BIGSERIAL PRIMARY KEY,
     code      TEXT NOT NULL UNIQUE,
-    title     TEXT NOT NULL
+    title     TEXT NOT NULL,
+    -- Set only on a lab course: the theory course it belongs to. A theory course has at most one lab course.
+    theory_course_id BIGINT UNIQUE REFERENCES courses(id),
+    UNIQUE (id, theory_course_id),                -- lets offerings check a lab's theory course
+    CHECK (theory_course_id <> id)
 );
 
 -- One row per (course, faculty, slot) option a student can pick.
@@ -22,9 +26,16 @@ CREATE TABLE offerings (
     slot_code    TEXT NOT NULL,
     capacity     INT NOT NULL CHECK (capacity >= 0),
     seats_taken  INT NOT NULL DEFAULT 0,
+    -- Set only on a lab: the theory class it goes with, and that class's course. The two foreign keys
+    -- below share theory_course_id, so a lab can only be tied to a class of its own theory course.
+    theory_course_id   BIGINT,
+    theory_offering_id BIGINT,
     UNIQUE (course_id, faculty_name, slot_code),
     UNIQUE (id, course_id),                       -- lets registrations check offering belongs to course
-    CHECK (seats_taken >= 0 AND seats_taken <= capacity)   -- never overbooked
+    CHECK (seats_taken >= 0 AND seats_taken <= capacity),  -- never overbooked
+    CHECK ((theory_course_id IS NULL) = (theory_offering_id IS NULL)),
+    FOREIGN KEY (course_id, theory_course_id) REFERENCES courses (id, theory_course_id),
+    FOREIGN KEY (theory_offering_id, theory_course_id) REFERENCES offerings (id, course_id)
 );
 
 -- A student holds at most one offering per course.
