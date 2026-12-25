@@ -1014,8 +1014,9 @@ the lock (one short run each, same laptop):
 
 These are the numbers from the day of the fix, so that both columns were measured the same way. A later rerun, after the
 review fixes, gave about 125 trade requests per second with none pending and about 50 with 2,000. The latest run, with
-the other programs closed, gave about 225 and 80. That is the run in `results/` and the README. Nothing in between was meant
-to make the app faster, and speeds vary this much between runs on a laptop, so the reruns don't show the code got faster.
+no other heavy programs running, gave about 225 and 80. That is the run in `results/` and the README. Nothing in between
+was meant to make the app faster, and speeds vary this much between runs on a laptop, so the reruns don't show the code
+got faster.
 
 **A measuring mistake worth knowing.** The first numbers were wrong because the laptop kept going to sleep during the runs.
 `run.py` now keeps it awake, and everything was measured again, the old version included. The rerun hit a similar problem:
