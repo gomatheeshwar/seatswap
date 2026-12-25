@@ -23,26 +23,26 @@ register for each other's class) and with SeatSwap:
 | How they trade | Trades completed | Traders left with neither seat | Seats sniped |
 |---|---|---|---|
 | **SeatSwap** | **40 of 40** | **0** | **0** |
-| WhatsApp way, no wait at all | 39 of 40 | 1 | 1 |
-| WhatsApp way, 1 second wait | 0 of 40 | 80 | 80 |
+| WhatsApp way, no wait at all | 37 of 40 | 3 | 3 |
+| WhatsApp way, 1 second wait | 0 of 40 | 79 | 79 |
 | WhatsApp way, 5 second wait | 0 of 40 | 80 | 80 |
 
-With no wait, the result is down to luck: over seven runs, some while the laptop was busy with other work, between 14 and
-39 of the 40 trades worked. The table shows the latest run, which was also the luckiest. The other rows came out the same
-in all seven, except that one run with a 1 second wait lost 79 seats instead of 80.
+With no wait, the result is down to luck: over eight runs, some while the laptop was busy with other work, between 14 and
+39 of the 40 trades worked. The table shows the latest run. The other rows came out the same in all eight, except that
+with a 1 second wait two of the runs, this one included, lost 79 seats and the others 80.
 
 **How fast is it?** Trade requests run one at a time, and each new one searches all the pending ones. A finished two-way
 trade takes two requests.
 
 | Requests already pending | Trade requests per second | Typical wait, 20 pairs at once |
 |---|---|---|
-| 0 | 225 | 81 ms |
-| 500 | 125 | 140 ms |
-| 2,000 | 82 | 200 ms |
+| 0 | 226 | 83 ms |
+| 500 | 127 | 150 ms |
+| 2,000 | 89 | 210 ms |
 
-Ordinary registrations keep working meanwhile. A registration typically took 65 ms with no trades, 48 ms with 20 pairs
-trading non-stop and 50 ms with 60, so the typical wait shows no slowdown. The slowest ones do suffer: with 60 pairs,
-1 in 20 took 0.64 seconds or more, against 0.43 seconds with no trades.
+Ordinary registrations keep working meanwhile. A registration typically took 57 ms with no trades, 50 ms with 20 pairs
+trading non-stop and 49 ms with 60, so the typical wait shows no slowdown. The slowest ones do suffer: with 60 pairs,
+1 in 20 took 0.20 seconds or more, against 0.12 seconds with no trades.
 
 **What the numbers don't say.** The server, the database and the simulated students shared one Windows laptop, and each
 row is one short run, so treat the speeds as rough: an earlier run the same day, with other programs open, managed only
