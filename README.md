@@ -23,30 +23,32 @@ register for each other's class) and with SeatSwap:
 | How they trade | Trades completed | Traders left with neither seat | Seats sniped |
 |---|---|---|---|
 | **SeatSwap** | **40 of 40** | **0** | **0** |
-| WhatsApp way, no wait at all | 14 of 40 | 40 | 40 |
+| WhatsApp way, no wait at all | 39 of 40 | 1 | 1 |
 | WhatsApp way, 1 second wait | 0 of 40 | 80 | 80 |
 | WhatsApp way, 5 second wait | 0 of 40 | 80 | 80 |
 
-With no wait, the result is down to luck: over five runs, some while the laptop was busy with other work, between 14 and
-37 of the 40 trades worked. The table shows the latest run. The other rows came out the same in all five.
+With no wait, the result is down to luck: over seven runs, some while the laptop was busy with other work, between 14 and
+39 of the 40 trades worked. The table shows the latest run, which was also the luckiest. The other rows came out the same
+in all seven, except that one run with a 1 second wait lost 79 seats instead of 80.
 
 **How fast is it?** Trade requests run one at a time, and each new one searches all the pending ones. A finished two-way
 trade takes two requests.
 
 | Requests already pending | Trade requests per second | Typical wait, 20 pairs at once |
 |---|---|---|
-| 0 | 126 | 90 ms |
-| 500 | 71 | 170 ms |
-| 2,000 | 52 | 270 ms |
+| 0 | 225 | 81 ms |
+| 500 | 125 | 140 ms |
+| 2,000 | 82 | 200 ms |
 
-Ordinary registrations keep working meanwhile. A registration typically took 100 ms with no trades, 150 ms with 20 pairs
-trading non-stop and 67 ms with 60, so the typical wait shows no clear slowdown. The slowest ones do suffer: with 60 pairs,
-1 in 20 took 1.1 seconds or more, against 0.5 seconds with no trades.
+Ordinary registrations keep working meanwhile. A registration typically took 65 ms with no trades, 48 ms with 20 pairs
+trading non-stop and 50 ms with 60, so the typical wait shows no slowdown. The slowest ones do suffer: with 60 pairs,
+1 in 20 took 0.64 seconds or more, against 0.43 seconds with no trades.
 
 **What the numbers don't say.** The server, the database and the simulated students shared one Windows laptop, and each
-row is one short run, so treat the speeds as rough. The waits of 0, 1 and 5 seconds and two eager snipers per class are
-our assumptions, not measurements of real students. After every run a check confirmed that seat counts were right, no
-class was overbooked, no student had two classes at once, and no request got a server error.
+row is one short run, so treat the speeds as rough: an earlier run the same day, with other programs open, managed only
+126 trade requests per second with none pending and 52 with 2,000. The waits of 0, 1 and 5 seconds and two eager snipers
+per class are our assumptions, not measurements of real students. After every run a check confirmed that seat counts
+were right, no class was overbooked, no student had two classes at once, and no request got a server error.
 
 ## How it works
 
