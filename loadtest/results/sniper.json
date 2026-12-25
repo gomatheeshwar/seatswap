@@ -6,16 +6,16 @@
     "traded": 40,
     "without_seat": 0,
     "sniped": 0,
-    "sniper_tries": 1380
+    "sniper_tries": 1793
   },
   {
     "way": "ManualPair",
     "pause_s": 0,
     "pairs": 40,
-    "traded": 14,
-    "without_seat": 40,
-    "sniped": 40,
-    "sniper_tries": 909
+    "traded": 39,
+    "without_seat": 1,
+    "sniped": 1,
+    "sniper_tries": 1858
   },
   {
     "way": "ManualPair",
@@ -24,7 +24,7 @@
     "traded": 0,
     "without_seat": 80,
     "sniped": 80,
-    "sniper_tries": 682
+    "sniper_tries": 1426
   },
   {
     "way": "ManualPair",
@@ -33,6 +33,6 @@
     "traded": 0,
     "without_seat": 80,
     "sniped": 80,
-    "sniper_tries": 1153
+    "sniper_tries": 1737
   }
 ]
