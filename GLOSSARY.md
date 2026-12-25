@@ -7,6 +7,9 @@ meetings, or changes `seats_taken`. Every change keeps each offering's `seats_ta
 knows nothing about HTTP or swap requests, so any booking system could use it. Its operations are `place`,
 `remove` and `rotate`; it raises `LedgerError` subclasses for refusals a user can cause.
 
+**Trading** (`trading.py`): the only code that writes `swap_requests`. Its operations are `ask`, `read`, `cancel` and
+`cancel_for_dropped_unit`. It knows nothing about HTTP; it raises `TradeError` subclasses for refusals a user can cause.
+
 **Unit**: the offerings a student takes, gives up or trades as one thing, written as a tuple of offering ids:
 `(theory, lab)`, or `(offering,)` for a one-part course or a repeater. Two units are the same only if every part is.
 The ledger does all of a unit or none of it, and doesn't know what theory and lab are.
