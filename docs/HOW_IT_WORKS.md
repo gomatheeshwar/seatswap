@@ -81,9 +81,9 @@ requests can run **at the same time** on different threads. That matters: it mea
 
 1. `.env` holds the connection settings, including the password. It's listed in `.gitignore`, so it never reaches
    GitHub. `.env.example` shows which keys are needed, with no real values.
-2. `load_dotenv()` (`db.py:6`) copies each line of `.env` into the process's **environment variables**: named
+2. `load_dotenv()` (in `db.py`) copies each line of `.env` into the process's **environment variables**: named
    values any program can read.
-3. `psycopg.connect()` (`db.py:11`) is called with no host, user, or password. That works because PostgreSQL's
+3. `psycopg.connect()` (in `db.py`) is called with no host, user, or password. That works because PostgreSQL's
    client library looks for environment variables named `PGHOST`, `PGUSER`, `PGPASSWORD`, and so on by itself.
    That's why the keys in `.env` have exactly those names.
 
@@ -97,6 +97,7 @@ The benefit: there's no password anywhere in the code, and the same code works o
 | `fastapi` | Web framework: routes URLs to functions, checks JSON, generates `/docs` | The API layer |
 | `uvicorn` | Web server that runs the FastAPI app | FastAPI can't listen on a port by itself |
 | `psycopg[binary]` | PostgreSQL driver for Python. `[binary]` includes a prebuilt C library, so nothing needs compiling on Windows | Talking to the database |
+| `psycopg-pool` | Keeps database connections open and lends them to requests | Opening one took about 64 ms, longer than most requests need it |
 | `python-dotenv` | Loads `.env` into environment variables | Keeps secrets out of code |
 | `pytest` | Test runner: finds `test_*` functions and runs them | Automated tests |
 | `httpx2` | HTTP client library. FastAPI's `TestClient` uses it to send requests straight to the app without a real network | Testing endpoints |
@@ -247,6 +248,16 @@ def get_connection() -> psycopg.Connection:
 * Opens a new connection using the `PG*` variables. If PostgreSQL doesn't answer within 5 seconds, it gives up
   with an error instead of hanging forever.
 * `-> psycopg.Connection` is a **type hint**: documentation for humans and editors. Python doesn't enforce it.
+* The tests and scripts use this. The running app borrows connections from a pool instead.
+
+**`make_pool()`** creates the **connection pool**: at most 30 open connections that requests borrow and return, like
+library books. The first version opened a new connection for every request. The Week 4 load test showed two problems with
+that: it was slow, and a crowd of requests went past PostgreSQL's limit of 100 connections, so students got a `500`.
+
+**`Slots(count)`** is a waiting line: at most `count` requests get past it at once. The pool needs one in front of it.
+FastAPI has about 40 worker threads. If 40 requests waited *inside* the pool, they would use up every thread, and the
+requests that hold the connections could never finish and return them. (With the waiting lines switched off, the tests
+hang.) A request waiting in `Slots` holds no thread and no connection.
 
 ```python
 if __name__ == "__main__":
@@ -287,8 +298,8 @@ check the response using `Student`.
 ### 5.2 The database dependency: `DbConn`
 
 ```python
-def get_db():
-    with get_connection() as conn:
+def get_db(request: Request, _: Annotated[None, Depends(db_slots, scope="function")]):
+    with request.app.state.pool.connection() as conn:
         yield conn
 
 DbConn = Annotated[psycopg.Connection, Depends(get_db, scope="function")]
@@ -299,13 +310,13 @@ for you and passes in the connection. The endpoint never opens or closes connect
 
 Because `get_db` uses `yield`, it runs in two halves:
 
-1. **Before the endpoint:** open a connection and hand it over (`yield conn`).
-2. **After the endpoint:** the `with` block ends. A psycopg connection's `with` block does one of two things:
+1. **Before the endpoint:** wait for a turn (`db_slots`), borrow a connection and hand it over (`yield conn`).
+2. **After the endpoint:** the `with` block ends. It does one of two things:
    * **commits** (makes the changes permanent) if no error happened, or
    * **rolls back** (undoes everything) if an error happened, including the `HTTPException` our code raises for
      409/400/404.
 
-   Then it closes the connection.
+   Then the connection goes back to the pool for the next request.
 
 `scope="function"` means step 2 happens **before the response is sent**, not after. So the client only gets
 `201 Created` once the data is actually committed. If the commit failed, the client would see an error instead
@@ -573,8 +584,8 @@ crash into a proper answer.
 
 1. **When the request is made.** If any part of the wanted unit overlaps something the student *keeps* → `409`. The unit
    they are giving up doesn't count.
-2. **When looking for a cycle.** `usable_requests` expires pending requests that clash with something the student
-   registered for since asking, so the search never builds a cycle on them.
+2. **When a cycle is found.** `expire_unusable` checks the requests in it. One that clashes with something the student
+   registered for since asking is expired, and the search runs again without it.
 3. **When moving.** A student can still register a clashing course between points 2 and 3, because registering doesn't
    take the trade lock. Then the constraint refuses the move, `rotate` undoes the whole cycle, and the search runs
    again without that student's request.
@@ -589,7 +600,7 @@ constraint removed on purpose, all 10 succeed, so the test does catch the bug. A
 
 Asha has a seat she would give up, and wants a different one. So do Ravi and Meera. This section explains how SeatSwap
 finds a set of students whose wishes fit together, and moves them all at once. The code is `create_swap_request`,
-`usable_requests` and `execute_cycle` in `main.py`, `find_cycle` in `cycles.py`, `units.py`, and `rotate` in
+`pending_requests`, `expire_unusable` and `execute_cycle` in `main.py`, `find_cycle` in `cycles.py`, `units.py`, and `rotate` in
 `ledger.py`.
 
 A trade can be for another faculty, another slot, another subject in the same slot, or another subject and slot. The
@@ -712,10 +723,10 @@ Everything below runs in **one transaction**. If any step fails, no request is s
 3. **Validate**: find the unit the student holds, check that they want a complete unit, that they don't already hold
    that course, and that it doesn't clash with anything they keep.
 4. **Insert** the request as `pending`.
-5. **Expire requests that can't run** (`usable_requests`): the student no longer holds exactly that unit, has registered for
-   something that clashes, or has got a class of the wanted course some other way. Step 3 and this step use the same SQL
-   conditions, written once (`CLASHES`, `HOLDS_WANTED_COURSE`).
-6. **Find a circle** among the rest (7.4). None? The request stays `pending`.
+5. **Find a circle** among the pending requests (7.4). None? The request stays `pending`.
+6. **Expire requests in it that can't run** (`expire_unusable`): the student no longer holds exactly that unit, has
+   registered for something that clashes, or has got a class of the wanted course some other way. If any did, go back to
+   step 5 without them. Step 3 and this step use the same SQL conditions, written once (`CLASHES`, `HOLDS_WANTED_COURSE`).
 7. **Move everyone** (`ledger.rotate`) and mark the requests `executed`.
 
 `rotate` first checks that the moves are *balanced*: every single offering is given up exactly as often as it is taken.
@@ -724,7 +735,7 @@ course keeps the registration's id. A move into another course makes a **new reg
 drop sent just before the trade could arrive just after it and delete the class the student had traded for. Now that
 drop gets a `404`.
 
-Between steps 5 and 7 a student can still register for some other class, because registering doesn't take the trade
+Between steps 6 and 7 a student can still register for some other class, because registering doesn't take the trade
 lock. If that makes a move impossible, the database refuses it (section 6.5) and `rotate` undoes the whole circle. Then
 steps 5 to 7 run again: the request that can't run is expired, and another circle may work. Stopping at the first failure
 was a real bug, found in review: if Ben wanted the same seat as the student who failed, he and the new request completed each
@@ -772,8 +783,17 @@ sequenceDiagram
 swap stayed inside a course. Now a circle can pass through any course, and we only know which ones after searching. If we
 locked just the courses of the two units, two halves of one circle could search at the same time and miss each other.
 
-**The cost** is that trade requests run one at a time, so there is a limit on how many fit in a second. Week 4 measures it.
-Registering, which is most of the traffic, doesn't take the lock.
+**The cost** is that trade requests run one at a time, so there is a limit on how many fit in a second: about 105 with
+nothing pending, 55 with 500 pending and 30 with 2,000, on the author's laptop (section 8.5).
+
+**Registering doesn't take the lock, but it used to wait anyway.** Registers and trades share the server's threads and
+connections, and trades waiting for the lock used them all up. With 60 pairs trading, only 9 registrations got through in
+10 seconds. Now at most 4 trade requests go in at once (`trade_slots`) and the rest wait outside, holding nothing. They
+lose nothing by it, since they run one at a time anyway.
+
+**Do less while holding the lock.** Everyone who trades is waiting for it. An earlier version checked *every* pending
+request before each search, which took most of the time. Now it searches first and checks only the circle it found. So a
+request that can't run may show `pending` for a while, but it is always checked before it could be used.
 
 **Why a trade locks no offerings.** It never changes `seats_taken`. A student registering at the same moment sees a full
 class stay full.
@@ -924,6 +944,10 @@ the bug in section 10.
 Lesson: a race test that relies on luck can pass while the bug is still there. Holding a lock to force the worst
 timing makes the test deterministic.
 
+**`test_waiting_trades_do_not_hold_up_registers`** holds the trade lock, sends 50 trade requests that have to wait for it,
+and checks that a student can still register. **`test_more_requests_at_once_than_connections_all_get_an_answer`** sends
+120 at once. Both use the app's real connection pool, and both failed or hung before the pool and its waiting lines.
+
 ### 8.4 What the tests do **not** prove
 
 * The register race depends on timing, so a pass lowers the risk rather than proving correctness. The CHECK
@@ -935,6 +959,37 @@ timing makes the test deterministic.
 * The swap tests that run one request at a time share one transaction, so every request gets the same
   `created_at` (PostgreSQL's `now()` is the transaction's start time). The "oldest first" test is really decided
   by the `id` tie-breaker. In the running app each request is its own transaction, so `created_at` differs.
+
+---
+
+### 8.5 The load test: `loadtest/`
+
+The tests ask "is it correct?". The load test asks "how much can it take, and does the attack we fear really fail?". It
+uses **Locust**, a tool that simulates many users, against a real server on a throwaway schema.
+
+| File | What it does |
+|---|---|
+| `run.py` | Fills the schema, starts the server, runs Locust, then checks the rules and saves the numbers |
+| `locustfile.py` | The simulated students: snipers, pairs who trade, and newcomers who register |
+| `world.py` | Creates the students and full classes, and checks the rules afterwards |
+| `results/` | The numbers quoted in the README |
+
+**The control.** "Snipers got 0 seats" means nothing if the snipers were too weak to get any. So the same snipers also
+attack students who trade the WhatsApp way. There they took all 80 seats after a one-second wait, so the 0 against
+SeatSwap means something.
+
+**Before and after.** The same test on the app as it was, and with the pool, the waiting lines and the shorter time under
+the lock (one short run each, same laptop):
+
+| Measurement | Before | After |
+|---|---|---|
+| Trade requests per second, 20 pairs, none pending | 8 | 105 |
+| Trade requests per second, 20 pairs, 2,000 pending | 4 | 30 |
+| Registrations finished in 10 s, no trades (about 200 sent) | 82 | 180 |
+| Registrations finished in 10 s, 60 pairs trading | 9 | 200 |
+
+**A measuring mistake worth knowing.** The first numbers were wrong because the laptop kept going to sleep during the runs.
+`run.py` now keeps it awake, and everything was measured again, the old version included.
 
 ---
 
@@ -1077,8 +1132,9 @@ Know these. An interviewer will respect you for naming them yourself.
 6. **Fixed: slot clashes weren't detected.** Registers and swaps that would give a student two classes at the same
    time are now refused (section 6.5).
 
-7. **Trades run one at a time.** One lock for the whole system is simple to prove correct, but it limits the number of trade
-   requests per second. Week 4 measures the limit.
+7. **Trades run one at a time.** One lock for the whole system is simple to prove correct, but it limits trade requests to
+   about 105 per second, and to about 30 with 2,000 pending, because each search still loads every pending request
+   (section 8.5). The limits also assume one server process: several would share PostgreSQL's 100 connections.
 
 8. **A lab course must be created before anyone registers for its theory.** Otherwise those students would hold half a course
    and couldn't add the lab. `POST /courses` refuses it (`409`) if anyone holds or has asked for a class of the theory. One
@@ -1190,7 +1246,7 @@ Try answering out loud before reading the model answer.
 16. **Why one lock for all trades instead of locking only the courses involved?**
     A circle can pass through any course, and which ones is known only after the search. With narrower locks, two halves of
     one circle could search at the same time and both find nothing. One lock is easy to prove correct. The price is that
-    trades run one at a time, which is measured, and registering doesn't pay it.
+    trades run one at a time: about 105 requests a second, or 30 with 2,000 pending. Registering doesn't take the lock.
 
 17. **Why isn't a plain breadth-first search enough to find a circle?**
     It remembers one way to reach each unit. If that way uses a student who is needed again later, it misses a circle that
@@ -1199,6 +1255,14 @@ Try answering out loud before reading the model answer.
 18. **Why does a trade into another course give the registration a new id?**
     A drop names a registration id. If the id moved with the student, a drop sent for the old course and delayed in the
     network would delete the class they had just traded for. With a new id it gets a 404.
+
+19. **What did load testing find that your tests didn't?**
+    Every request opened its own connection, so a crowd went past PostgreSQL's limit and got 500s. Registers don't take the
+    trade lock, but trades waiting for it used up the threads they share. A connection pool with waiting lines fixed both.
+
+20. **How do you know the sniper test is fair?**
+    It has a control. The same snipers attack students who drop and re-register by hand, and take every seat after a
+    one-second wait. Against SeatSwap they take none.
 
 ---
 
@@ -1219,3 +1283,5 @@ make the choice and write the reason in your own words.
 | 8 | One trade lock for the whole system | Lock only the courses in the circle; a background matcher | Simple to prove, and two requests can't miss each other. Costs trades per second | You (2026-12-23) |
 | 9 | A repeater trades only with a repeater of the same part | Let anyone take the seat | Otherwise a lab seat would be left free | You (2026-12-23) |
 | 10 | A trade into another course makes a new registration id | Keep the id | A late drop can't delete the class just traded for | Claude, approved by you (2026-12-23) |
+| 11 | Connection pool of 30, with a waiting line in front and a separate one of 4 for trades | A new connection per request; a pool alone | The load test showed 500s and slow registers; a pool alone can use up every thread | Claude, approved by you (2026-12-25) |
+| 12 | Search first, then check only the circle found | Check every pending request before each search | Less time under the one lock. A stale request may show `pending` for longer | Claude (2026-12-25) |

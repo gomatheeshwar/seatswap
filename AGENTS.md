@@ -58,7 +58,7 @@ can load its own. `db.load_schema` loads both; tests and the verify skill use it
 
 ## Status
 
-As of 2026-12-23 (Weeks 1, 2 and 3 done, plus the registration ledger, timetable clash checking and cross-course trades):
+As of 2026-12-25 (Weeks 1 to 4 done, plus the registration ledger, timetable clash checking and cross-course trades):
 
 * Done: PostgreSQL 17 installed locally; `schema.sql` loaded into the `seatswap` database.
 * Done: Python `.venv` with pinned `requirements.txt`. `db.py` opens connections from `.env` (PG\* variables);
@@ -69,7 +69,7 @@ As of 2026-12-23 (Weeks 1, 2 and 3 done, plus the registration ledger, timetable
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
 savepoint, so a failed insert gives the seat back. Drop takes the shared trade lock, so no trade can move the
 registration meanwhile, then deletes it and gives the seat back.
-* Done: 243 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 251 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 other constraint errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives.
@@ -78,8 +78,7 @@ throwaway `seatswap_concurrency` schema. 50 threads race to register (checked ag
 which it caught). 20 threads drop the same registration, with the timing forced by holding the offering's row lock;
 this reproduced a 500 on simultaneous drops, now fixed.
 * Done: atomic swaps, two-way and multi-party. `POST /swap-requests` takes the trade lock, checks the
-idempotency key, validates, and inserts the request. Then it marks pending requests that can't run any more `expired`,
-and `cycles.find_cycle` (pure Python, unit-tested without a database) finds the shortest cycle of pending requests that includes the
+idempotency key, validates, and inserts the request. Then `cycles.find_cycle` (pure Python, unit-tested without a database) finds the shortest cycle of pending requests that includes the
 new one, at most 5 students (`MAX_CYCLE_LENGTH`), oldest requests first among equally short ones. Every student in the
 cycle moves in the same transaction, so all move or none do; `seats_taken` never changes, so no seat is ever free
 and full offerings can swap. A two-way swap is a cycle of length 2. `GET /swap-requests/{id}` reads a request. A partial unique index allows one pending request per student
@@ -106,11 +105,11 @@ throwaway schema to prove features end to end.
 * Done: timetable clash checking (`docs/HOW_IT_WORKS.md` section 6.5). `slot_meetings` holds the VIT timetable, the
 ledger copies each registration's class times into `registration_meetings`, and a btree_gist exclusion constraint there
 refuses overlaps (`ledger.Clash`, 409). `POST /offerings` checks slot codes. A swap request into a clash gets 409;
-`usable_requests` expires pending requests that clash since; a clash that appears mid-swap moves nobody, and the search
+`expire_unusable` expires requests in a found cycle that clash since; a clash that appears mid-swap moves nobody, and the search
 runs again without that request. `place` and `rotate` also lock the student rows, lowest id first, after the offering locks: with
 the constraint alone, 22 of 2,031 simultaneous registers for one student deadlocked (500); with the lock, 0 of 4,000.
 Without the constraint, 10 clashing courses registered at once all succeed, so the race test does catch it.
-* Done: the dev database was reloaded with the new schema and the VIT timetable on 2026-12-22. After a later schema change
+* Done: the dev database was reloaded with the cross-course schema and the VIT timetable on 2026-12-25. After a later schema change
 it must be reloaded again (drops dev data: confirm with the author first).
 * Done: cross-course trades, with theory and lab moving together (`docs/HOW_IT_WORKS.md` section 7; design in
 `docs/superpowers/specs/2026-12-23-cross-course-trades-design.md`). A lab course names its theory course and a lab its
@@ -122,8 +121,14 @@ creating and cancelling requests, shared for drops, not taken by registers. With
 tests failed 3 of 3 runs (2 to 6 of 20 requests got 500s).
 * Fixed in review: a move refused mid-swap used to end the search, so two requests that complete each other could both stay
 pending for good; and a lab course added after students held the theory left them with half a course (now 409).
-* Pending: the dev database still has the schema of 2026-12-22, so the app doesn't work on it until it is reloaded (ask first).
-* Next: Week 4 (Locust with a sniper scenario, README). Measure how many trade requests per second the one lock allows.
+* Done: Week 4 load tests (`loadtest/`, `docs/HOW_IT_WORKS.md` section 8.5; Locust is only in `loadtest/requirements.txt`).
+40 pairs trading under attack: SeatSwap 40 of 40 trades, 0 seats sniped; by hand with a 1 s wait, 0 of 40, 80 sniped. About 105
+trade requests per second, 30 with 2,000 pending. Run it with `loadtest\run.py sniper|speed|registers`, one at a time.
+* Done: the load test found 500s (one new connection per request) and registers stuck behind waiting trades. Now a pool of 30
+connections (`db.make_pool`) with waiting lines in front (`db.Slots`: 30 requests, of which 4 trades). A pool without them hangs.
+* Done: `execute_cycle` searches first and checks only the requests in the cycle found (`expire_unusable`), so a stale request
+elsewhere stays `pending` until a cycle would use it.
+* Next: buffer until Jan 3: final review, and the author walks through every decision.
 
 ## Working with the author
 
