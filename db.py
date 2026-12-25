@@ -27,12 +27,17 @@ def make_pool() -> ConnectionPool:
     """Connections that requests borrow and give back, because opening one takes longer than using it.
 
     It opens them as they are needed. `check` replaces one that broke, say because PostgreSQL restarted.
+    While PostgreSQL can't be reached, a request gives up after 10 seconds (PoolTimeout). The pool waits
+    longer before each new try, so it starts over after 5 seconds: by default the waits would grow for
+    5 minutes, and requests would go on failing long after PostgreSQL was back.
     """
     return ConnectionPool(
         kwargs={"connect_timeout": 5},
         min_size=0,
         max_size=POOL_SIZE,
         check=ConnectionPool.check_connection,
+        timeout=10,
+        reconnect_timeout=5,
         open=False,
     )
 

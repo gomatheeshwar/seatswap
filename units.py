@@ -20,19 +20,29 @@ class UnitError(Exception):
 def chosen_unit(
     conn: psycopg.Connection, offering_id: int, lab_offering_id: int | None, *, repeating: bool
 ) -> Unit:
-    """The unit a student is asking for, or UnitError if it isn't a complete one."""
+    """The unit a student is asking for, or UnitError if it isn't a complete one.
+
+    Until the transaction ends, the offering's course can't be given a lab course, so the unit stays complete.
+    """
+    # Students share this lock, so they never wait for each other here; only adding a lab course
+    # (FOR UPDATE in create_course) waits for them, or they for it.
     row = conn.execute(
         """
-        SELECT c.theory_course_id IS NOT NULL,
-               EXISTS (SELECT FROM courses AS lab WHERE lab.theory_course_id = c.id)
+        SELECT c.id, c.theory_course_id IS NOT NULL
         FROM offerings AS o JOIN courses AS c ON c.id = o.course_id
         WHERE o.id = %s
+        FOR KEY SHARE OF c
         """,
         (offering_id,),
     ).fetchone()
     if row is None:
         raise ledger.UnknownOffering("Offering does not exist")
-    is_lab, has_labs = row
+    course_id, is_lab = row
+    # A separate query, because one query sees the data as it was when it started: if the lock had to
+    # wait, a lab course added meanwhile would be missed.
+    has_labs = conn.execute(
+        "SELECT EXISTS (SELECT FROM courses WHERE theory_course_id = %s)", (course_id,)
+    ).fetchone()[0]
 
     if repeating:
         if lab_offering_id is not None:

@@ -259,6 +259,10 @@ FastAPI has about 40 worker threads. If 40 requests waited *inside* the pool, th
 requests that hold the connections could never finish and return them. (With the waiting lines switched off, the tests
 hang.) A request waiting in `Slots` holds no thread and no connection.
 
+If PostgreSQL can't be reached, a request gives up after 10 seconds and gets a `503` ("try again shortly"). The pool waits
+longer and longer between its own tries, so `reconnect_timeout=5` makes it start over after 5 seconds. With the default of
+5 minutes, requests could keep failing long after PostgreSQL was back.
+
 ```python
 if __name__ == "__main__":
 ```
@@ -274,19 +278,27 @@ if __name__ == "__main__":
 ```python
 class InputModel(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1, extra="forbid")
+
+    @field_validator("*")
+    @classmethod
+    def no_nul(cls, value): ...
 ```
 
 A **model** describes what a JSON body must look like. FastAPI uses it to check every incoming request
 **before** your function runs. If the check fails, FastAPI replies `422 Unprocessable Entity` and your function
 never runs.
 
-`InputModel` is the shared base, so every input model gets three rules:
+`InputModel` is the shared base, so every input model gets four rules:
 * `str_strip_whitespace=True`: `"  Dr. Rao "` becomes `"Dr. Rao"`. Without it, `"A1"` and `"A1 "` would count
   as different slots.
 * `str_min_length=1`: empty strings (including `"   "` once trimmed) are rejected.
 * `extra="forbid"`: unknown fields are rejected. This matters: `RegistrationCreate` has no `course_id`, so a
   client **can't** send its own `course_id`. The server works out the course from the offering. If a client could
   send one, it could lie about it.
+* `no_nul` refuses text containing the invisible NUL character, which PostgreSQL can't store.
+
+Text also has a longest length (`Code` 50, `Text` 200 characters) and `capacity` a largest value. Without these limits,
+input the database can't store ended in a `500`, which blames the server for the client's mistake.
 
 `Field(gt=0)` means "greater than 0" and `Field(ge=0)` means "greater than or equal to 0". IDs start at 1, so 0 or
 negative IDs are rejected straight away.
@@ -519,7 +531,7 @@ A **deadlock** happens when two transactions wait for each other forever:
 
 The standard cure is to **always take locks in the same order**. Everyone uses this one:
 
-> trade lock → offerings (lowest id first) → students (lowest id first) → registrations
+> trade lock → the wanted course → offerings (lowest id first) → students (lowest id first) → registrations
 
 | Action | Trade lock | Offerings | Students |
 |---|---|---|---|
@@ -1137,8 +1149,10 @@ Know these. An interviewer will respect you for naming them yourself.
    (section 8.5). The limits also assume one server process: several would share PostgreSQL's 100 connections.
 
 8. **A lab course must be created before anyone registers for its theory.** Otherwise those students would hold half a course
-   and couldn't add the lab. `POST /courses` refuses it (`409`) if anyone holds or has asked for a class of the theory. One
-   gap is left: a register running at the very same moment as that request can still slip through.
+   and couldn't add the lab. `POST /courses` refuses it (`409`) if anyone holds or has asked for a class of the theory. It
+   locks the theory course's row first (`FOR UPDATE`), and every register or trade request takes a shared lock
+   (`FOR KEY SHARE`) on the course it wants, so neither can slip past the other's check. Students never wait for each other
+   on this lock.
 
 ---
 
