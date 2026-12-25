@@ -122,8 +122,8 @@ tests failed 3 of 3 runs (2 to 6 of 20 requests got 500s).
 * Fixed in review: a move refused mid-swap used to end the search, so two requests that complete each other could both stay
 pending for good; and a lab course added after students held the theory left them with half a course (now 409).
 * Done: Week 4 load tests (`loadtest/`, `docs/HOW_IT_WORKS.md` section 8.5; Locust is only in `loadtest/requirements.txt`).
-40 pairs trading under attack: SeatSwap 40 of 40 trades, 0 seats sniped; by hand with a 1 s wait, 0 of 40, 80 sniped. About 225
-trade requests per second, 80 with 2,000 pending (rerun 2026-12-25 on a quiet laptop; the run before it, with other programs
+40 pairs trading under attack: SeatSwap 40 of 40 trades, 0 seats sniped; by hand with a 1 s wait, 0 of 40, 79 sniped. About 225
+trade requests per second, 90 with 2,000 pending (final rerun 2026-12-25 on a quiet laptop; an earlier run, with other programs
 open, gave 125 and 50, so the code didn't get faster). Run it with
 `loadtest\run.py sniper|speed|registers`, one at a time and with no other heavy program running.
 * Done: the load test found 500s (one new connection per request) and registers stuck behind waiting trades. Now a pool of 30
