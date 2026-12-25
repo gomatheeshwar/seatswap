@@ -160,7 +160,7 @@ Those live in `tests/test_concurrency.py`; run them with `.venv\Scripts\python.e
 .venv\Scripts\python.exe .claude\skills\verify-seatswap\verify.py cleanup
 ```
 
-Stops only the processes this run started, by pid (never by name), then drops `seatswap_verify_<run id>` (it refuses any
+Stops only the processes this run started, by pid and start time (never by name), then drops `seatswap_verify_<run id>` (it refuses any
 schema without that prefix) and marks the run `cleaned`. The background `launch` task then ends by itself with
 `server exited with code 1`, which is expected after cleanup. The evidence folder is **kept**; cleanup prints its path and
 file count. Run cleanup after every attempt, including failed ones; `verify.py runs` shows anything still `running`.

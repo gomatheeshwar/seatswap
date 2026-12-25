@@ -7,9 +7,10 @@ setup data so every connection can see it, send requests from many threads at on
 drop the schema afterwards.
 """
 
+import socket
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Barrier
 
 import pytest
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient
 
 import ledger
 from db import get_connection, load_schema
-from main import app, get_db
+from main import CourseCreate, app, create_course, get_db
 
 STUDENTS = 50
 
@@ -1036,3 +1037,83 @@ def test_more_requests_at_once_than_connections_all_get_an_answer(committed_db, 
 
     with ThreadPoolExecutor(120) as pool:
         assert Counter(pool.map(register, student_ids, timeout=60)) == {201: 5, 409: 115}
+
+
+# ---------- adding a lab course while students ask for its theory ----------
+
+
+@pytest.mark.parametrize("ask", ["register", "trade"])
+def test_a_lab_course_waits_for_a_student_taking_its_theory(committed_db, ask):
+    """The student has been told the course has no lab, but hasn't committed when a lab course arrives.
+
+    Forced: a blocker holds the theory class, so the student's request stops after that check.
+    """
+    db = committed_db
+    theory, other = (add_slot_offering(db, code, slot) for code, slot in (("T1", "A1"), ("T2", "B1")))
+    theory_course = db.execute("SELECT course_id FROM offerings WHERE id = %s", (theory,)).fetchone()[0]
+    student = add_students(db, 1)[0]
+    db.commit()
+    url, body = "/registrations", register_body(student, theory)
+    if ask == "trade":
+        register_all([student], other)
+        url, body = "/swap-requests", trade_body(student, other, theory)
+
+    with ThreadPoolExecutor(2) as pool, get_connection() as blocker:
+        blocker.execute("SELECT 1 FROM seatswap_concurrency.offerings WHERE id = %s FOR UPDATE", (theory,))
+        asked = pool.submit(TestClient(app, raise_server_exceptions=False).post, url, json=body)
+        wait_until_blocked(db, 1)
+        lab = pool.submit(
+            TestClient(app, raise_server_exceptions=False).post,
+            "/courses",
+            json={"code": "T1P", "title": "Lab", "theory_course_id": theory_course},
+        )
+        wait([lab], timeout=2)  # it should be waiting for the student's request
+        blocker.commit()
+
+        assert (asked.result().status_code, lab.result().status_code) == (201, 409)
+
+
+def test_a_register_waits_for_a_lab_course_being_added(committed_db):
+    """The other order: the lab course is in but not committed when the student asks for the theory alone."""
+    db = committed_db
+    theory = add_slot_offering(db, "T1", "A1")
+    theory_course = db.execute("SELECT course_id FROM offerings WHERE id = %s", (theory,)).fetchone()[0]
+    student = add_students(db, 1)[0]
+    db.commit()
+
+    with ThreadPoolExecutor(1) as pool, get_connection() as admin:
+        admin.execute("SET search_path TO seatswap_concurrency")
+        create_course(CourseCreate(code="T1P", title="Lab", theory_course_id=theory_course), admin)
+        register = pool.submit(
+            TestClient(app, raise_server_exceptions=False).post,
+            "/registrations",
+            json=register_body(student, theory),
+        )
+        wait([register], timeout=2)  # it should be waiting to learn whether there is a lab
+        admin.commit()
+
+        assert register.result().status_code == 400
+        assert register.result().json() == {"detail": "Choose a lab for this theory class"}
+
+
+# ---------- the database is down ----------
+
+
+def test_requests_recover_soon_after_the_database_comes_back(committed_db, monkeypatch):
+    """While PostgreSQL can't be reached the answer is a 503; once it can, requests soon work again."""
+    schema = committed_db.execute("SELECT current_schema()").fetchone()[0]
+    committed_db.rollback()
+    monkeypatch.setenv("PGOPTIONS", f"-c search_path={schema}")
+    monkeypatch.delitem(app.dependency_overrides, get_db)
+    with socket.socket() as unused, TestClient(app, raise_server_exceptions=False) as client:
+        unused.bind(("127.0.0.1", 0))  # bound but not listening, so connecting to it is refused
+        with monkeypatch.context() as down:
+            down.setenv("PGHOST", "127.0.0.1")
+            down.setenv("PGPORT", str(unused.getsockname()[1]))
+            began = time.monotonic()
+            response = client.get("/swap-requests/1")
+            assert response.status_code == 503
+            assert time.monotonic() - began < 15
+
+        # Back up. One more request may still be unlucky, but not minutes of them.
+        assert 404 in [client.get("/swap-requests/1").status_code for _ in range(2)]

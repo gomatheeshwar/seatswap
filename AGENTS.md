@@ -43,8 +43,8 @@ Python, FastAPI, PostgreSQL 17, psycopg (raw SQL, no ORM), pytest, Locust (load 
 a repeater. A swap request is an edge: "I hold unit X, I want unit Y", in any courses. Two-way swaps are cycles of
 length 2. Multi-party swaps are found by cycle detection on pending requests, each student at most once per cycle.
 * `swap\_requests.idempotency\_key` is unique, so a retried request is never applied twice.
-* Swaps run in a single transaction. Locks are always taken in this order: the one trade lock, then offerings (lowest id
-first), then students (lowest id first), then registrations.
+* Swaps run in a single transaction. Locks are always taken in this order: the one trade lock, then the wanted course
+(shared; only adding a lab course takes it exclusively), then offerings (lowest id first), then students (lowest id first), then registrations.
 * `seats\_taken` is updated in the same transaction as the registration change.
 * `schema.sql` holds only generic tables. VIT's timetable rows live in `seeds/vit_timetable.sql`, so another system
 can load its own. `db.load_schema` loads both; tests and the verify skill use it.
@@ -69,7 +69,7 @@ As of 2026-12-25 (Weeks 1 to 4 done, plus the registration ledger, timetable cla
 `UPDATE ... SET seats_taken = seats_taken + 1 WHERE seats_taken < capacity` and inserts the registration in the same
 savepoint, so a failed insert gives the seat back. Drop takes the shared trade lock, so no trade can move the
 registration meanwhile, then deletes it and gives the seat back.
-* Done: 251 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
+* Done: 274 pytest tests passing. Each test runs inside a rolled-back transaction in a throwaway `seatswap_test` schema
 (`tests/conftest.py`), so tests never touch real data.
 * Pattern in use: let the database decide. Duplicates are caught with `ON CONFLICT ... DO NOTHING` (409), and
 other constraint errors are caught inside a savepoint (`with conn.transaction():`) so the request's transaction survives.
@@ -128,6 +128,9 @@ trade requests per second, 30 with 2,000 pending. Run it with `loadtest\run.py s
 connections (`db.make_pool`) with waiting lines in front (`db.Slots`: 30 requests, of which 4 trades). A pool without them hangs.
 * Done: `execute_cycle` searches first and checks only the requests in the cycle found (`expire_unusable`), so a stale request
 elsewhere stays `pending` until a cycle would use it.
+* Fixed in the full review of 2026-12-25: a lab course added while a student was taking its theory could leave them with half a
+course (now the course row is locked); unstorable text or capacity gave a 500 (now 422); a database outage gave a 500 after
+30 s and could outlast the outage by minutes (now a 503 after 10 s); verify.py cleanup could stop a program that reused a pid.
 * Next: buffer until Jan 3: final review, and the author walks through every decision.
 
 ## Working with the author

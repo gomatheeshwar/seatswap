@@ -111,6 +111,38 @@ def pid_alive(pid: int | None) -> bool:
     return True
 
 
+def process_started(pid: int | None) -> str | None:
+    """When this process started, or None if it isn't running. Windows gives the pid of a finished
+    program to a new one, so only the pid and this time together say that it is still the same program."""
+    if not pid_alive(pid):
+        return None
+    if os.name != "nt":
+        ps = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+        return ps.stdout.strip() or None
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    created, exited, kernel, user = (ctypes.c_ulonglong() for _ in range(4))
+    ok = kernel32.GetProcessTimes(
+        handle, *(ctypes.byref(field) for field in (created, exited, kernel, user))
+    )
+    kernel32.CloseHandle(handle)
+    return str(created.value) if ok else None
+
+
+def own_pids(state: dict) -> list[int]:
+    """The processes this run started that are still running, and not another program with the same pid."""
+    return [
+        state[key]
+        for key in ("server_pid", "pid")
+        if state.get(f"{key}_started") and process_started(state.get(key)) == state[f"{key}_started"]
+    ]
+
+
 def parent_pid(pid: int) -> int | None:
     """The parent of a process (Windows only). Needed because .venv\\Scripts\\python.exe is a
     launcher: the real server is its child, and the child is what listens on the port."""
@@ -330,6 +362,7 @@ def cmd_launch(args) -> None:
     # reaped by agent harnesses that clean up untracked processes.
     process = subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     state["pid"] = process.pid
+    state["pid_started"] = process_started(process.pid)
     state["status"] = "running"
     save_state(state)
 
@@ -341,6 +374,7 @@ def cmd_launch(args) -> None:
         ours = owner is not None and (owner == process.pid or parent_pid(owner) == process.pid)
         if ours and state.get("server_pid") != owner:
             state["server_pid"] = owner  # the launcher itself, or its child: both are ours
+            state["server_pid_started"] = process_started(owner)
             save_state(state)
         if all(ok for _, ok, _ in doctor_checks(state)):
             print(json.dumps({key: state[key] for key in ("run_id", "base_url", "schema", "evidence_dir", "git")}, indent=2))
@@ -430,11 +464,10 @@ def cmd_db(args) -> None:
 
 def cmd_cleanup(args) -> None:
     state = load_state(args.run)
-    started = [pid for pid in (state.get("server_pid"), state.get("pid")) if pid]  # only what launch started
+    started = own_pids(state)
     for pid in started:
-        if pid_alive(pid):
-            stop_process(pid)
-    still_running = [pid for pid in started if pid_alive(pid)]
+        stop_process(pid)
+    still_running = own_pids(state)
     if still_running:
         sys.exit(f"Could not stop pid(s) {still_running}; schema left in place.")
     schema = state["schema"]
@@ -458,7 +491,7 @@ def cmd_runs(args) -> None:
     current = CURRENT.read_text().strip() if CURRENT.exists() else None
     for path in sorted(ROOT.glob("*/state.json")):
         state = json.loads(path.read_text())
-        alive = "alive" if pid_alive(state.get("server_pid") or state.get("pid")) else "stopped"
+        alive = "alive" if own_pids(state) else "stopped"
         mark = "*" if state["run_id"] == current else " "
         print(f"{mark} {state['run_id']}  {state['status']:<9} {alive:<7} {state['base_url']}  {state['schema']}")
 

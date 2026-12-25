@@ -8,7 +8,8 @@ Students take and give up units: a tuple of offerings that go together, such as 
 does all of a unit or none of it. Which offerings may form a unit is decided by the caller.
 
 Locks are always taken in this order, so no two transactions can each wait for the other:
-trade lock, then offerings (lowest id first), then students (lowest id first), then registrations.
+trade lock, then the wanted course (units.chosen_unit), then offerings (lowest id first), then students
+(lowest id first), then registrations.
 """
 
 from collections import Counter

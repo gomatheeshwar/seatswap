@@ -6,6 +6,7 @@ import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
+from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import ledger
@@ -46,20 +47,44 @@ async def unit_error(request: Request, error: units.UnitError) -> JSONResponse:
     return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"detail": str(error)})
 
 
+@app.exception_handler(PoolTimeout)
+async def database_unavailable(request: Request, error: PoolTimeout) -> JSONResponse:
+    # db_slots lets in only as many requests as there are connections, so waiting this long for one
+    # means that PostgreSQL can't be reached. Nothing was changed, so the client can safely try again.
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "The database can't be reached; try again shortly"},
+    )
+
+
 # The most students one swap may involve. It bounds how far the cycle search looks, so each
 # request stays fast however many are pending; a longer cycle is simply left pending.
 MAX_CYCLE_LENGTH = 5
 
 
 class InputModel(BaseModel):
-    """Base for request bodies: trim strings, reject empty strings and unknown fields."""
+    """Base for request bodies: trim strings, reject empty strings, NUL characters and unknown fields."""
 
     model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1, extra="forbid")
 
+    @field_validator("*")
+    @classmethod
+    def no_nul(cls, value):
+        if isinstance(value, str) and "\0" in value:
+            raise ValueError("must not contain a NUL character")  # PostgreSQL can't store one
+        return value
+
+
+# Text needs a limit, because PostgreSQL refuses an index entry over about 2,700 bytes. An offering's
+# faculty and slots share one: 2 x 200 characters of at most 4 bytes fit.
+Code = Annotated[str, Field(max_length=50)]
+Text = Annotated[str, Field(max_length=200)]
+MAX_INT = 2**31 - 1  # the largest number an INT column holds
+
 
 class StudentCreate(InputModel):
-    reg_no: str
-    name: str
+    reg_no: Code
+    name: Text
 
 
 class Student(StudentCreate):
@@ -67,8 +92,8 @@ class Student(StudentCreate):
 
 
 class CourseCreate(InputModel):
-    code: str
-    title: str
+    code: Code
+    title: Text
     theory_course_id: int | None = Field(default=None, gt=0)  # only on a lab course
 
 
@@ -84,9 +109,9 @@ def natural_order(slot: str) -> list[str | int]:
 
 class OfferingCreate(InputModel):
     course_id: int = Field(gt=0)
-    faculty_name: str
-    slot_code: str
-    capacity: int = Field(ge=0)
+    faculty_name: Text
+    slot_code: Text
+    capacity: int = Field(ge=0, le=MAX_INT)
     theory_offering_id: int | None = Field(default=None, gt=0)  # only on a lab: its theory class
 
     @field_validator("slot_code")
@@ -132,7 +157,7 @@ class SwapRequestCreate(InputModel):
     from_offering_id: int = Field(gt=0)
     to_offering_id: int = Field(gt=0)
     to_lab_offering_id: int | None = Field(default=None, gt=0)  # needed if the wanted course has a lab
-    idempotency_key: str = Field(max_length=200)
+    idempotency_key: Text
 
     @model_validator(mode="after")
     def offerings_differ(self):
@@ -218,8 +243,10 @@ def create_student(student: StudentCreate, conn: DbConn) -> Student:
 )
 def create_course(course: CourseCreate, conn: DbConn) -> Course:
     if course.theory_course_id is not None:
+        # The lock waits for every student who is taking this theory course right now, and makes later
+        # ones wait for us: see units.chosen_unit. So the check for students below can't miss anyone.
         theory = conn.execute(
-            "SELECT theory_course_id FROM courses WHERE id = %s", (course.theory_course_id,)
+            "SELECT theory_course_id FROM courses WHERE id = %s FOR UPDATE", (course.theory_course_id,)
         ).fetchone()
         if theory is None:
             raise HTTPException(
