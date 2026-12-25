@@ -49,9 +49,12 @@ class was overbooked, no student had two classes at once, and no request got a s
 ```mermaid
 flowchart LR
     S[Students] -->|HTTP| A["FastAPI<br/>main.py"]
+    A -->|"ask for or cancel a trade"| T["trading.py<br/>trade requests"]
+    A -->|"take or give back seats"| L["ledger.py<br/>the only code that moves seats"]
     A -->|"is it a complete unit?"| U["units.py<br/>theory and lab rules"]
-    A -->|"is there a circle?"| C["cycles.py<br/>shortest circle, up to 5 students"]
-    A -->|"take, give back or trade seats"| L["ledger.py<br/>the only code that moves seats"]
+    T -->|"is it a complete unit?"| U
+    T -->|"is there a circle?"| C["cycles.py<br/>shortest circle, up to 5 students"]
+    T -->|"move everyone in the circle"| L
     L --> P[("PostgreSQL<br/>refuses overbooking and clashes")]
 ```
 

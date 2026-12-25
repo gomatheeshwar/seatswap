@@ -68,7 +68,7 @@ commands use when `--run` is omitted. Pass `--run <id>` anyway: it is unambiguou
 Runs are isolated by port and schema, so two can run side by side. When another agent may be running one, always pass
 `--run <id>` and never drive a run you did not launch. `verify.py runs` lists runs (`*` marks the current one).
 
-The server does not reload. After editing `main.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` or
+The server does not reload. After editing `main.py`, `trading.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` or
 `seeds/vit_timetable.sql`, clean up and launch again; doctor fails with "code unchanged since launch" until you do.
 
 ## Doctor
@@ -85,7 +85,7 @@ Read-only. Run it first whenever anything looks off. It checks:
   child; launch records the child's pid;
 - `GET /swap-requests/<sentinel id>` returns the sentinel, which proves the server reads this run's schema and not
   `public`;
-- `main.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` and `seeds/vit_timetable.sql` are unchanged since launch.
+- `main.py`, `trading.py`, `cycles.py`, `db.py`, `ledger.py`, `units.py`, `schema.sql` and `seeds/vit_timetable.sql` are unchanged since launch.
 
 It prints `OK`/`FAIL` per check and exits 1 if any fails. Do not drive a run that fails doctor; clean it up and relaunch.
 

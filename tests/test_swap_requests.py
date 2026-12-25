@@ -4,7 +4,7 @@ import psycopg
 import pytest
 
 import ledger
-import main
+import trading
 
 
 def add_offering(db, course_id, faculty_name, capacity=60, slot_code="A1", theory=None):
@@ -565,7 +565,7 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
     """
     x, y, lab, asha, ravi = two_slots
     asha_request = client.post("/swap-requests", json=swap_body(asha, x, y, key="a")).json()
-    real_find_cycle = main.find_cycle
+    real_find_cycle = trading.find_cycle
 
     def find_cycle_then_register(*args, **kwargs):
         cycle = real_find_cycle(*args, **kwargs)
@@ -574,7 +574,7 @@ def test_clash_appearing_just_before_the_moves_leaves_the_request_pending(
         return cycle
 
     with monkeypatch.context() as patch:
-        patch.setattr(main, "find_cycle", find_cycle_then_register)
+        patch.setattr(trading, "find_cycle", find_cycle_then_register)
         response = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r"))
 
     assert response.status_code == 201
@@ -595,13 +595,13 @@ def test_new_request_that_clashes_before_the_search_is_expired(
     """
     x, y, lab, asha, ravi = two_slots
     ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r")).json()
-    real_pending_requests = main.pending_requests
+    real_pending_requests = trading.pending_requests
 
     def register_then_pending_requests(conn):
         ledger.place(db, asha, (lab,))
         return real_pending_requests(conn)
 
-    monkeypatch.setattr(main, "pending_requests", register_then_pending_requests)
+    monkeypatch.setattr(trading, "pending_requests", register_then_pending_requests)
 
     response = client.post("/swap-requests", json=swap_body(asha, x, y, key="a"))
 
@@ -1027,7 +1027,7 @@ def test_taking_the_wanted_course_just_before_the_moves_leaves_the_request_pendi
     m2 = add_class(db, "MAT101", "C1", faculty_name="Dr. Iyer")
     asha, ravi = holders(client, db, x, m)
     asha_request = asked(client, asha, x, m)
-    real_find_cycle = main.find_cycle
+    real_find_cycle = trading.find_cycle
 
     def find_cycle_then_register(*args, **kwargs):
         cycle = real_find_cycle(*args, **kwargs)
@@ -1035,7 +1035,7 @@ def test_taking_the_wanted_course_just_before_the_moves_leaves_the_request_pendi
             ledger.place(db, asha, (m2,))
         return cycle
 
-    monkeypatch.setattr(main, "find_cycle", find_cycle_then_register)
+    monkeypatch.setattr(trading, "find_cycle", find_cycle_then_register)
     response = asked(client, ravi, m, x)
 
     assert response["status"] == "pending"

@@ -5,13 +5,12 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
-from psycopg.rows import dict_row
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import ledger
+import trading
 import units
-from cycles import SwapEdge, Unit, find_cycle
 from db import POOL_SIZE, Slots, make_pool
 
 
@@ -34,12 +33,24 @@ LEDGER_ERROR_STATUS = {
     ledger.RegistrationNotFound: status.HTTP_404_NOT_FOUND,
 }
 
+# The same for the refusals of trading.
+TRADE_ERROR_STATUS = {
+    trading.UnknownWantedOffering: status.HTTP_400_BAD_REQUEST,
+    trading.RequestNotFound: status.HTTP_404_NOT_FOUND,
+    trading.TradeConflict: status.HTTP_409_CONFLICT,
+}
+
 
 @app.exception_handler(ledger.LedgerError)
 async def ledger_error(request: Request, error: ledger.LedgerError) -> JSONResponse:
     # The request's transaction has already rolled back: FastAPI passes the error through
     # get_db before it reaches this handler.
     return JSONResponse(status_code=LEDGER_ERROR_STATUS[type(error)], content={"detail": str(error)})
+
+
+@app.exception_handler(trading.TradeError)
+async def trade_error(request: Request, error: trading.TradeError) -> JSONResponse:
+    return JSONResponse(status_code=TRADE_ERROR_STATUS[type(error)], content={"detail": str(error)})
 
 
 @app.exception_handler(units.UnitError)
@@ -55,11 +66,6 @@ async def database_unavailable(request: Request, error: PoolTimeout) -> JSONResp
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"detail": "The database can't be reached; try again shortly"},
     )
-
-
-# The most students one swap may involve. It bounds how far the cycle search looks, so each
-# request stays fast however many are pending; a longer cycle is simply left pending.
-MAX_CYCLE_LENGTH = 5
 
 
 class InputModel(BaseModel):
@@ -500,88 +506,7 @@ def drop_registration(registration_id: int, conn: DbConn) -> None:
         (student_id, list(unit)),
     ).fetchall()
     ledger.remove(conn, [registration_id, *(id for (id,) in ids)])
-    # The student's requests to give up this unit can never run now.
-    conn.execute(
-        """
-        UPDATE swap_requests SET status = 'cancelled', updated_at = now()
-        WHERE student_id = %s AND from_offering_id = ANY(%s) AND status = 'pending'
-        """,
-        (student_id, list(unit)),
-    )
-
-
-SELECT_SWAP_REQUEST = """
-    SELECT id, student_id, from_offering_id, from_lab_offering_id, to_offering_id, to_lab_offering_id,
-           idempotency_key, status
-    FROM swap_requests
-"""
-
-
-def swap_request_by_id(conn: psycopg.Connection, swap_request_id: int) -> SwapRequest | None:
-    row = (
-        conn.cursor(row_factory=dict_row)
-        .execute(SELECT_SWAP_REQUEST + "WHERE id = %s", (swap_request_id,))
-        .fetchone()
-    )
-    return SwapRequest(**row) if row else None
-
-
-def swap_request_by_key(conn: psycopg.Connection, key: str) -> SwapRequest | None:
-    row = (
-        conn.cursor(row_factory=dict_row)
-        .execute(SELECT_SWAP_REQUEST + "WHERE idempotency_key = %s", (key,))
-        .fetchone()
-    )
-    return SwapRequest(**row) if row else None
-
-
-def replay(existing: SwapRequest, request: SwapRequestCreate, response: Response) -> SwapRequest:
-    """Answer a retry: the same request gets the stored one back; a different one is refused."""
-    if existing.model_dump(include=set(SwapRequestCreate.model_fields)) != request.model_dump():
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Idempotency key was already used for a different swap request",
-        )
-    response.status_code = status.HTTP_200_OK
-    return existing
-
-
-# Why a request can't run, as SQL conditions on a row `s` with a swap request's columns. The unit being
-# given up never counts against the one wanted. (IS DISTINCT FROM: a lab may be null, and `<> NULL` is
-# never true.)
-KEEPS = """
-    r.student_id = s.student_id
-    AND r.offering_id IS DISTINCT FROM s.from_offering_id
-    AND r.offering_id IS DISTINCT FROM s.from_lab_offering_id
-"""
-CLASHES = f"""EXISTS (
-    SELECT FROM offering_meetings AS wanted
-    JOIN registration_meetings AS held ON held.minutes && wanted.minutes
-    JOIN registrations AS r ON r.id = held.registration_id
-    WHERE wanted.offering_id IN (s.to_offering_id, s.to_lab_offering_id) AND {KEEPS}
-)"""
-HOLDS_WANTED_COURSE = f"""EXISTS (
-    SELECT FROM offerings AS wanted
-    JOIN registrations AS r ON r.course_id = wanted.course_id
-    WHERE wanted.id IN (s.to_offering_id, s.to_lab_offering_id) AND {KEEPS}
-)"""
-# The student must hold every part of the unit given up, and not another part that goes with it.
-NO_LONGER_HOLDS_UNIT = f"""(
-    EXISTS (
-        SELECT FROM unnest(ARRAY[s.from_offering_id, s.from_lab_offering_id]) AS part (id)
-        WHERE part.id IS NOT NULL AND NOT EXISTS (
-            SELECT FROM registrations AS r
-            WHERE r.student_id = s.student_id AND r.offering_id = part.id
-        )
-    )
-    OR EXISTS (
-        SELECT FROM offerings AS given
-        JOIN offerings AS other
-          ON other.theory_offering_id = given.id OR other.id = given.theory_offering_id
-        JOIN registrations AS r ON r.offering_id = other.id
-        WHERE given.id = s.from_offering_id AND {KEEPS}
-    )
-)"""
+    trading.cancel_for_dropped_unit(conn, student_id, unit)
 
 
 @app.post(
@@ -609,173 +534,10 @@ NO_LONGER_HOLDS_UNIT = f"""(
 def create_swap_request(
     swap: SwapRequestCreate, conn: DbConn, response: Response
 ) -> SwapRequest:
-    # One transaction: if anything below fails, no request is saved and no registration moves.
-    with conn.transaction():
-        ledger.lock_trades(conn)
-
-        # Check the key before validating. A retry must get the original answer back, even if
-        # the swap has executed since and the student no longer holds from_offering.
-        existing = swap_request_by_key(conn, swap.idempotency_key)
-        if existing is not None:
-            return replay(existing, swap, response)
-
-        held = units.held_unit(conn, swap.student_id, swap.from_offering_id)
-        if held is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Student is not registered in from_offering",
-            )
-        if held[0] != swap.from_offering_id:
-            raise units.UnitError("Use the theory class as from_offering")
-
-        try:
-            wanted = units.wanted_unit(conn, held, swap.to_offering_id, swap.to_lab_offering_id)
-        except ledger.UnknownOffering:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="to_offering does not exist",
-            ) from None
-        if wanted == held:
-            raise units.UnitError("Student already holds what they want")
-
-        from_lab_id = held[1] if len(held) == 2 else None
-        row = (
-            swap.student_id,
-            swap.from_offering_id,
-            from_lab_id,
-            swap.to_offering_id,
-            swap.to_lab_offering_id,
-        )
-        holds_course, clashes = conn.execute(
-            f"""
-            SELECT {HOLDS_WANTED_COURSE}, {CLASHES}
-            FROM (VALUES (%s::bigint, %s::bigint, %s::bigint, %s::bigint, %s::bigint)) AS s
-                (student_id, from_offering_id, from_lab_offering_id, to_offering_id, to_lab_offering_id)
-            """,
-            row,
-        ).fetchone()
-        if holds_course:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Student already holds the wanted course",
-            )
-        if clashes:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="to_offering clashes with the student's timetable",
-            )
-
-        try:
-            with conn.transaction():
-                request_id = conn.execute(
-                    """
-                    INSERT INTO swap_requests
-                        (student_id, from_offering_id, from_lab_offering_id,
-                         to_offering_id, to_lab_offering_id, idempotency_key)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    RETURNING id
-                    """,
-                    (*row, swap.idempotency_key),
-                ).fetchone()[0]
-        except psycopg.errors.UniqueViolation:
-            # uq_swap_one_pending: one pending request per student per unit given up. (It can't be the
-            # idempotency key: only one request is created at a time, and we have just looked it up.)
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Student already has a pending swap request from this offering",
-            ) from None
-
-        execute_cycle(conn, SwapEdge(request_id, swap.student_id, held, wanted))
-        return swap_request_by_id(conn, request_id)
-
-
-def expire_unusable(conn: psycopg.Connection, request_ids: list[int]) -> set[int]:
-    """Expire those of these pending requests that can't run any more, and return their ids.
-
-    A request can't run if:
-    - its student no longer holds exactly the unit given up. A drop cancels such requests already, so
-      this is a safety net (say, a registration removed outside the API).
-    - the wanted unit clashes with a class the student has registered for since asking.
-    - the student has got a class of the wanted course since asking, by registering or by another trade.
-    """
-    expired = conn.execute(
-        f"""
-        UPDATE swap_requests AS s SET status = 'expired', updated_at = now()
-        WHERE s.id = ANY(%s) AND s.status = 'pending'
-          AND ({NO_LONGER_HOLDS_UNIT} OR {CLASHES} OR {HOLDS_WANTED_COURSE})
-        RETURNING s.id
-        """,
-        (request_ids,),
-    )
-    return {request_id for (request_id,) in expired}
-
-
-def pending_requests(conn: psycopg.Connection) -> list[SwapEdge]:
-    """Every pending request, oldest first. Some may not be able to run any more: see expire_unusable."""
-    rows = conn.execute(
-        """
-        SELECT id, student_id, from_offering_id, from_lab_offering_id, to_offering_id, to_lab_offering_id
-        FROM swap_requests WHERE status = 'pending'
-        ORDER BY created_at, id
-        """
-    ).fetchall()
-    return [
-        SwapEdge(request_id, student_id, unit_of(from_id, from_lab), unit_of(to_id, to_lab))
-        for request_id, student_id, from_id, from_lab, to_id, to_lab in rows
-    ]
-
-
-def unit_of(offering_id: int, lab_offering_id: int | None) -> Unit:
-    return (offering_id,) if lab_offering_id is None else (offering_id, lab_offering_id)
-
-
-def execute_cycle(conn: psycopg.Connection, new: SwapEdge) -> None:
-    """Run the shortest swap cycle that includes the new request, if there is one.
-
-    Every student in the cycle moves along their request, all in the caller's transaction:
-    either everyone moves or, if anything fails, nobody does. The requests' status says what
-    happened. The caller must hold the trade lock.
-    """
-    pending = pending_requests(conn)
-    if expire_unusable(conn, [new.request_id]):
-        return  # the student registered for something in its way just after it was checked
-    while True:
-        cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
-        if cycle is None:
-            return
-
-        # Check only the requests in this cycle, not every pending one: everyone who trades is waiting
-        # for the lock we hold, and with 2,000 pending, checking them all took most of the time.
-        # If one can't run, look again without it, because another cycle may work.
-        in_cycle = [edge.request_id for edge in cycle]
-        expired = expire_unusable(conn, in_cycle)
-        if not expired:
-            # The swap itself. A cycle is balanced (every offering in it loses one student and gains
-            # one), so the ledger accepts it and no seat is ever free for an outsider to take.
-            try:
-                ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
-                break
-            except (ledger.Clash, ledger.AlreadyInCourse):
-                # The trade lock doesn't stop a student registering for a course, so one of them took a
-                # clashing class, or the wanted course, after the check. Nobody moved. If we gave up
-                # here, two requests that complete each other could both stay pending for good.
-                expired = expire_unusable(conn, in_cycle)
-                if not expired:
-                    return  # can't happen: what refused the move is committed, so its request expires
-        if new.request_id in expired:
-            return
-        pending = [edge for edge in pending if edge.request_id not in expired]
-
-    request_ids = [edge.request_id for edge in cycle]
-    marked = conn.execute(
-        """
-        UPDATE swap_requests SET status = 'executed', updated_at = now()
-        WHERE id = ANY(%s) AND status = 'pending'
-        """,
-        (request_ids,),
-    ).rowcount
-    if marked != len(cycle):
-        raise RuntimeError("a swap request changed while the trade lock was held")
+    request, is_new = trading.ask(conn, **swap.model_dump())
+    if not is_new:
+        response.status_code = status.HTTP_200_OK
+    return SwapRequest(**request._asdict())
 
 
 @app.get(
@@ -788,14 +550,7 @@ def execute_cycle(conn: psycopg.Connection, new: SwapEdge) -> None:
     },
 )
 def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
-    found = swap_request_by_id(conn, swap_request_id)
-    if found is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Swap request does not exist",
-        )
-    return found
-
+    return SwapRequest(**trading.read(conn, swap_request_id)._asdict())
 
 
 @app.post(
@@ -813,24 +568,4 @@ def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
     },
 )
 def cancel_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
-    # Before reading the request: while we hold the lock, no circle can be using it.
-    ledger.lock_trades(conn)
-    found = swap_request_by_id(conn, swap_request_id)
-    if found is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Swap request does not exist",
-        )
-    if found.status == "cancelled":
-        return found  # a retried cancel gets the same answer
-    if found.status != "pending":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Swap request was already {found.status}",
-        )
-
-    conn.execute(
-        "UPDATE swap_requests SET status = 'cancelled', updated_at = now() WHERE id = %s",
-        (swap_request_id,),
-    )
-    return found.model_copy(update={"status": "cancelled"})
+    return SwapRequest(**trading.cancel(conn, swap_request_id)._asdict())

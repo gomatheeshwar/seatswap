@@ -56,6 +56,16 @@ together (section 7).
 * **PostgreSQL:** stores the data. It also **enforces the rules** (no overbooking, no double registration), so
   even buggy Python code can't break them.
 
+Behind `main.py`, each file has one job:
+
+| File | Its job |
+|---|---|
+| `main.py` | HTTP: checks the JSON, calls the files below, and turns their answers and refusals into responses |
+| `trading.py` | Trade requests: saves, reads, cancels and expires them, and runs a circle when one is found |
+| `cycles.py` | Finds the circle. Plain Python, no database |
+| `units.py` | Knows which theory and lab go together |
+| `ledger.py` | The only code that moves seats |
+
 ### What `uvicorn main:app` starts
 
 `main:app` means "in the file `main.py`, find the variable called `app`". uvicorn imports `main.py`, and that
@@ -443,8 +453,9 @@ Theory and lab are dropped together, whichever of the two registrations was name
    be moved. Other drops can still run beside it.
 2. Finds the whole unit with `units.held_unit`. Nothing there? `404`.
 3. Calls `ledger.remove` with the registration ids of the unit.
-4. Cancels the student's pending trade requests that give up this unit. This stays in the route on purpose: the ledger
-   knows nothing about trade requests, so any booking system could use it.
+4. Cancels the student's pending trade requests that give up this unit (`trading.cancel_for_dropped_unit`). The
+   route makes this call, not `remove`, on purpose: the ledger knows nothing about trade requests, so any booking system
+   could use it.
 
 Inside `remove`:
 
@@ -487,7 +498,7 @@ psycopg's `with conn.transaction():` behaves in one of two ways:
   connection stays usable.
 
 Both cases happen in this project:
-* In `create_swap_request`, the block is the first thing the request does, so it's a real `BEGIN ... COMMIT`.
+* In `trading.ask` (`POST /swap-requests`), the block is the first thing the request does, so it's a real `BEGIN ... COMMIT`.
 * In `create_registration`, a SELECT runs first and has already started a transaction, so the block is a savepoint.
 * In the **tests**, every request runs inside the test's own outer transaction (section 8), so these blocks are
   always savepoints. That's why the test can keep querying after a failed request.
@@ -611,9 +622,10 @@ constraint removed on purpose, all 10 succeed, so the test does catch the bug. A
 ## 7. Trades: units, circles and the trade lock
 
 Asha has a seat she would give up, and wants a different one. So do Ravi and Meera. This section explains how SeatSwap
-finds a set of students whose wishes fit together, and moves them all at once. The code is `create_swap_request`,
-`pending_requests`, `expire_unusable` and `execute_cycle` in `main.py`, `find_cycle` in `cycles.py`, `units.py`, and `rotate` in
-`ledger.py`.
+finds a set of students whose wishes fit together, and moves them all at once. The code is `ask`,
+`pending_requests`, `expire_unusable` and `execute_cycle` in `trading.py`, `find_cycle` in `cycles.py`, `units.py`, and `rotate` in
+`ledger.py`. The routes in `main.py` only pass the request on. Like the ledger, `trading.py` knows nothing about HTTP: it raises
+its own errors (`TradeError`), and `trade_error` in `main.py` turns each kind into a status code.
 
 A trade can be for another faculty, another slot, another subject in the same slot, or another subject and slot. The
 code has no special case for any of them: each is just "I hold this, I want that".
@@ -1299,3 +1311,4 @@ make the choice and write the reason in your own words.
 | 10 | A trade into another course makes a new registration id | Keep the id | A late drop can't delete the class just traded for | Claude, approved by you (2026-12-23) |
 | 11 | Connection pool of 30, with a waiting line in front and a separate one of 4 for trades | A new connection per request; a pool alone | The load test showed 500s and slow registers; a pool alone can use up every thread | Claude, approved by you (2026-12-25) |
 | 12 | Search first, then check only the circle found | Check every pending request before each search | Less time under the one lock. A stale request may show `pending` for longer | Claude (2026-12-25) |
+| 13 | Trade logic in its own file, `trading.py`, with no HTTP in it | Leave it in `main.py` | Each file has one job, and another system could use the trades without our API. Behaviour is unchanged | Claude, approved by you (2026-12-25) |

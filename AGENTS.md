@@ -99,7 +99,7 @@ removed). Register racing a drop of the last seat is tested.
 * Done: registration ledger (`ledger.py`, see `GLOSSARY.md`): the only code that writes registrations, their meetings or
 `seats_taken`. `place` (register), `remove` (drop, under the shared trade lock) and `rotate` (a swap; refuses unbalanced
 moves or a student listed twice). It knows nothing about HTTP or swap requests: it raises `LedgerError` subclasses,
-which one exception handler in `main.py` maps to 400/404/409, and the drop route cancels swap requests itself.
+which one exception handler in `main.py` maps to 400/404/409, and the drop route cancels swap requests through `trading.py`.
 Tested directly in `tests/test_ledger.py`. The `verify-seatswap` skill (`.claude/skills/`) drives a real server on a
 throwaway schema to prove features end to end.
 * Done: timetable clash checking (`docs/HOW_IT_WORKS.md` section 6.5). `slot_meetings` holds the VIT timetable, the
@@ -131,7 +131,10 @@ elsewhere stays `pending` until a cycle would use it.
 * Fixed in the full review of 2026-12-25: a lab course added while a student was taking its theory could leave them with half a
 course (now the course row is locked); unstorable text or capacity gave a 500 (now 422); a database outage gave a 500 after
 30 s and could outlast the outage by minutes (now a 503 after 10 s); verify.py cleanup could stop a program that reused a pid.
-* Next: buffer until Jan 3: final review, and the author walks through every decision.
+* Done: trade logic moved from `main.py` to `trading.py` (`ask`, `read`, `cancel`, `cancel_for_dropped_unit`), with no change in
+behaviour. It is the only code that writes `swap_requests`, knows nothing about HTTP, and raises `TradeError` subclasses, which
+`main.py` maps to 400/404/409.
+* Next: rerun the load tests (their numbers predate the review fixes), then buffer until Jan 3: final review, and the author walks through every decision.
 
 ## Working with the author
 

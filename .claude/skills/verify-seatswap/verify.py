@@ -33,7 +33,8 @@ from db import get_connection, load_schema  # noqa: E402  (loads .env; never pri
 ROOT = Path(tempfile.gettempdir()) / "seatswap-verify"
 CURRENT = ROOT / "current"
 CODE_FILES = (
-    "main.py", "cycles.py", "db.py", "ledger.py", "units.py", "schema.sql", "seeds/vit_timetable.sql",
+    "main.py", "trading.py", "cycles.py", "db.py", "ledger.py", "units.py", "schema.sql",
+    "seeds/vit_timetable.sql",
 )
 SCHEMA_PREFIX = "seatswap_verify_"
 READY_TIMEOUT = 30
