@@ -595,13 +595,13 @@ def test_new_request_that_clashes_before_the_search_is_expired(
     """
     x, y, lab, asha, ravi = two_slots
     ravi_request = client.post("/swap-requests", json=swap_body(ravi, y, x, key="r")).json()
-    real_usable_requests = main.usable_requests
+    real_pending_requests = main.pending_requests
 
-    def register_then_usable_requests(conn):
+    def register_then_pending_requests(conn):
         ledger.place(db, asha, (lab,))
-        return real_usable_requests(conn)
+        return real_pending_requests(conn)
 
-    monkeypatch.setattr(main, "usable_requests", register_then_usable_requests)
+    monkeypatch.setattr(main, "pending_requests", register_then_pending_requests)
 
     response = client.post("/swap-requests", json=swap_body(asha, x, y, key="a"))
 
@@ -1071,3 +1071,22 @@ def test_database_refuses_a_request_for_the_unit_given_up(db, bcse303):
             """,
             (c.asha, c.theory, c.lab_p, c.theory, c.lab_p),
         )
+
+
+def test_stale_request_outside_the_circle_waits_until_it_would_be_used(client, db):
+    """Only requests in a circle are checked. A stale one elsewhere stays pending, but never runs."""
+    x = add_class(db, "CSE101", "A1")
+    m = add_class(db, "MAT101", "B1")
+    p = add_class(db, "PHY101", "C1")
+    q = add_class(db, "CHY101", "D1")
+    asha, ravi, meera, kiran = holders(client, db, x, m, p, q)
+    stale = asked(client, asha, x, m)
+    remove_registration_directly(db, asha)
+
+    assert asked(client, meera, p, q)["status"] == "pending"
+    assert asked(client, kiran, q, p)["status"] == "executed"
+    assert status_of(client, stale["id"]) == "pending"
+
+    assert asked(client, ravi, m, x)["status"] == "pending"
+    assert status_of(client, stale["id"]) == "expired"
+    assert held_offerings(db, ravi) == {m}

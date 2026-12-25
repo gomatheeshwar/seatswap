@@ -989,3 +989,50 @@ def test_another_circle_is_used_if_the_first_one_fails(committed_db, taken):
     assert (status[asha_request], status[ben_request]) == ("expired", "executed")
     assert held_offerings(db, asha) == {x, other}
     assert (held_offerings(db, ben), held_offerings(db, ravi)) == ({y}, {x})
+
+
+@pytest.fixture
+def real_server(committed_db, monkeypatch):
+    """The app with its real connection handling, serving many threads from one event loop, like uvicorn."""
+    schema = committed_db.execute("SELECT current_schema()").fetchone()[0]
+    committed_db.rollback()
+    monkeypatch.setenv("PGOPTIONS", f"-c search_path={schema}")
+    monkeypatch.delitem(app.dependency_overrides, get_db)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+
+
+def test_waiting_trades_do_not_hold_up_registers(committed_db, real_server):
+    """50 trade requests wait for the trade lock; a student can still register straight away."""
+    db = committed_db
+    _, offering_id = add_offering(db, capacity=1)
+    student_id = add_students(db, 1)[0]
+    db.commit()
+    trade = trade_body(student_id, offering_id, offering_id + 1)
+    register = register_body(student_id, offering_id)
+
+    ledger.lock_trades(db)  # held by this connection, so no trade request can go on
+    with ThreadPoolExecutor(51) as pool:
+        trades = [pool.submit(real_server.post, "/swap-requests", json=trade) for _ in range(50)]
+        try:
+            time.sleep(3)  # let them all reach the server and queue up
+            registered = pool.submit(real_server.post, "/registrations", json=register)
+            assert registered.result(timeout=10).status_code == 201
+            assert not any(waiting.done() for waiting in trades)
+        finally:
+            db.rollback()  # release the lock, so the trades can finish
+        assert {waiting.result(timeout=60).status_code for waiting in trades} <= {400, 409}
+
+
+def test_more_requests_at_once_than_connections_all_get_an_answer(committed_db, real_server):
+    """120 students at once, more than PostgreSQL's 100 connections. Nobody gets a 500."""
+    db = committed_db
+    _, offering_id = add_offering(db, capacity=5)
+    student_ids = add_students(db, 120)
+    db.commit()
+
+    def register(student_id):
+        return real_server.post("/registrations", json=register_body(student_id, offering_id)).status_code
+
+    with ThreadPoolExecutor(120) as pool:
+        assert Counter(pool.map(register, student_ids, timeout=60)) == {201: 5, 409: 115}

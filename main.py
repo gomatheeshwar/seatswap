@@ -1,4 +1,5 @@
 import re
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
 import psycopg
@@ -10,9 +11,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 import ledger
 import units
 from cycles import SwapEdge, Unit, find_cycle
-from db import get_connection
+from db import POOL_SIZE, Slots, make_pool
 
-app = FastAPI(title="SeatSwap")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Keep one connection pool for as long as the server runs."""
+    with make_pool() as app.state.pool:
+        yield
+
+
+app = FastAPI(title="SeatSwap", lifespan=lifespan)
 
 # The HTTP status for each refusal the ledger can raise. The ledger's message becomes the response detail.
 LEDGER_ERROR_STATUS = {
@@ -143,12 +152,22 @@ class ErrorResponse(BaseModel):
     detail: str
 
 
-def get_db():
-    with get_connection() as conn:
+# Wait here for a turn, not inside the pool: requests waiting in the pool would use up the worker
+# threads that the requests holding its connections need to finish.
+db_slots = Slots(POOL_SIZE)
+
+# Trade requests run one at a time anyway (ledger.lock_trades). Letting only a few wait for that lock
+# leaves the other connections free, so registering never queues behind a crowd of trades.
+trade_slots = Slots(4)
+TRADE_TURN = [Depends(trade_slots, scope="function")]  # on a route, so it comes before the connection
+
+
+def get_db(request: Request, _: Annotated[None, Depends(db_slots, scope="function")]):
+    with request.app.state.pool.connection() as conn:
         yield conn
 
 
-# One connection per request; it commits after the endpoint returns, or rolls back on error.
+# One borrowed connection per request; it commits after the endpoint returns, or rolls back on error.
 DbConn = Annotated[psycopg.Connection, Depends(get_db, scope="function")]
 
 
@@ -540,6 +559,7 @@ NO_LONGER_HOLDS_UNIT = f"""(
 
 @app.post(
     "/swap-requests",
+    dependencies=TRADE_TURN,
     status_code=status.HTTP_201_CREATED,
     responses={
         status.HTTP_200_OK: {
@@ -642,23 +662,29 @@ def create_swap_request(
         return swap_request_by_id(conn, request_id)
 
 
-def usable_requests(conn: psycopg.Connection) -> list[SwapEdge]:
-    """Expire the pending requests that can't run, and return the rest, oldest first.
+def expire_unusable(conn: psycopg.Connection, request_ids: list[int]) -> set[int]:
+    """Expire those of these pending requests that can't run any more, and return their ids.
 
     A request can't run if:
     - its student no longer holds exactly the unit given up. A drop cancels such requests already, so
       this is a safety net (say, a registration removed outside the API).
     - the wanted unit clashes with a class the student has registered for since asking.
     - the student has got a class of the wanted course since asking, by registering or by another trade.
-    Leaving one in the graph would let the search build a cycle that can't be carried out.
     """
-    conn.execute(
+    expired = conn.execute(
         f"""
         UPDATE swap_requests AS s SET status = 'expired', updated_at = now()
-        WHERE s.status = 'pending' AND ({NO_LONGER_HOLDS_UNIT} OR {CLASHES} OR {HOLDS_WANTED_COURSE})
-        """
+        WHERE s.id = ANY(%s) AND s.status = 'pending'
+          AND ({NO_LONGER_HOLDS_UNIT} OR {CLASHES} OR {HOLDS_WANTED_COURSE})
+        RETURNING s.id
+        """,
+        (request_ids,),
     )
+    return {request_id for (request_id,) in expired}
 
+
+def pending_requests(conn: psycopg.Connection) -> list[SwapEdge]:
+    """Every pending request, oldest first. Some may not be able to run any more: see expire_unusable."""
     rows = conn.execute(
         """
         SELECT id, student_id, from_offering_id, from_lab_offering_id, to_offering_id, to_lab_offering_id
@@ -683,28 +709,35 @@ def execute_cycle(conn: psycopg.Connection, new: SwapEdge) -> None:
     either everyone moves or, if anything fails, nobody does. The requests' status says what
     happened. The caller must hold the trade lock.
     """
-    pending = usable_requests(conn)
+    pending = pending_requests(conn)
+    if expire_unusable(conn, [new.request_id]):
+        return  # the student registered for something in its way just after it was checked
     while True:
-        if new not in pending:
-            return  # expired: the student registered for something in its way just after it was checked
         cycle = find_cycle(new, pending, max_length=MAX_CYCLE_LENGTH)
         if cycle is None:
             return
 
-        # The swap itself. A cycle is balanced (every offering in it loses one student and gains one),
-        # so the ledger accepts it and no seat is ever free for a student outside the cycle to take.
-        try:
-            ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
-            break
-        except (ledger.Clash, ledger.AlreadyInCourse):
-            # The trade lock doesn't stop a student registering for a course, so one of them took a
-            # clashing class, or the wanted course, after usable_requests looked. Nobody moved. Look
-            # again without the request that can't run: another cycle may work, and if we gave up
-            # here, two requests that complete each other could both stay pending for good.
-            still_usable = usable_requests(conn)
-            if len(still_usable) >= len(pending):
-                return  # can't happen: what refused the move is committed, so its request expires
-            pending = still_usable
+        # Check only the requests in this cycle, not every pending one: everyone who trades is waiting
+        # for the lock we hold, and with 2,000 pending, checking them all took most of the time.
+        # If one can't run, look again without it, because another cycle may work.
+        in_cycle = [edge.request_id for edge in cycle]
+        expired = expire_unusable(conn, in_cycle)
+        if not expired:
+            # The swap itself. A cycle is balanced (every offering in it loses one student and gains
+            # one), so the ledger accepts it and no seat is ever free for an outsider to take.
+            try:
+                ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
+                break
+            except (ledger.Clash, ledger.AlreadyInCourse):
+                # The trade lock doesn't stop a student registering for a course, so one of them took a
+                # clashing class, or the wanted course, after the check. Nobody moved. If we gave up
+                # here, two requests that complete each other could both stay pending for good.
+                expired = expire_unusable(conn, in_cycle)
+                if not expired:
+                    return  # can't happen: what refused the move is committed, so its request expires
+        if new.request_id in expired:
+            return
+        pending = [edge for edge in pending if edge.request_id not in expired]
 
     request_ids = [edge.request_id for edge in cycle]
     marked = conn.execute(
@@ -740,6 +773,7 @@ def get_swap_request(swap_request_id: int, conn: DbConn) -> SwapRequest:
 
 @app.post(
     "/swap-requests/{swap_request_id}/cancel",
+    dependencies=TRADE_TURN,
     responses={
         status.HTTP_404_NOT_FOUND: {
             "model": ErrorResponse,

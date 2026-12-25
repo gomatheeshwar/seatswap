@@ -1,7 +1,10 @@
+import asyncio
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import psycopg
 from dotenv import load_dotenv
+from psycopg_pool import ConnectionPool
 
 REPO = Path(__file__).resolve().parent
 # The generic engine first, then the data for one registration system (VIT's timetable).
@@ -13,6 +16,42 @@ load_dotenv(REPO / ".env", interpolate=False)
 def get_connection() -> psycopg.Connection:
     """Open a connection using PostgreSQL's PG* environment variables."""
     return psycopg.connect(connect_timeout=5)
+
+
+# PostgreSQL allows 100 connections in total. This also stays below the 40 worker threads FastAPI runs
+# endpoints on, so a request that holds a connection never has to wait for a thread.
+POOL_SIZE = 30
+
+
+def make_pool() -> ConnectionPool:
+    """Connections that requests borrow and give back, because opening one takes longer than using it.
+
+    It opens them as they are needed. `check` replaces one that broke, say because PostgreSQL restarted.
+    """
+    return ConnectionPool(
+        kwargs={"connect_timeout": 5},
+        min_size=0,
+        max_size=POOL_SIZE,
+        check=ConnectionPool.check_connection,
+        open=False,
+    )
+
+
+class Slots:
+    """A FastAPI dependency that lets at most `count` requests past at once; the others wait their turn.
+
+    A waiting request is only a paused coroutine: it holds no thread and no connection.
+    """
+
+    def __init__(self, count: int):
+        self.count = count
+        # A semaphore belongs to one event loop. The server has one; the tests start many.
+        self._by_loop: WeakKeyDictionary = WeakKeyDictionary()
+
+    async def __call__(self):
+        semaphore = self._by_loop.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(self.count))
+        async with semaphore:
+            yield
 
 
 def load_schema(conn: psycopg.Connection) -> None:
