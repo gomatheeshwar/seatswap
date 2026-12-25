@@ -1,0 +1,3 @@
+# Only for the load tests; the app itself does not need this.
+-r ../requirements.txt
+locust==2.48.0

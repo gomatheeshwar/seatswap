@@ -1,0 +1,39 @@
+[
+  {
+    "traders": 0,
+    "pending": 500,
+    "register_count": 180,
+    "register_per_second": 22.1,
+    "register_p50_ms": 110,
+    "register_p95_ms": 340,
+    "register_p99_ms": 370
+  },
+  {
+    "traders": 20,
+    "pending": 500,
+    "trade_count": 302,
+    "trade_per_second": 30.9,
+    "trade_p50_ms": 440,
+    "trade_p95_ms": 1900,
+    "trade_p99_ms": 2200,
+    "register_count": 197,
+    "register_per_second": 20.2,
+    "register_p50_ms": 130,
+    "register_p95_ms": 820,
+    "register_p99_ms": 1000
+  },
+  {
+    "traders": 60,
+    "pending": 500,
+    "trade_count": 386,
+    "trade_per_second": 34.7,
+    "trade_p50_ms": 1400,
+    "trade_p95_ms": 3500,
+    "trade_p99_ms": 3600,
+    "register_count": 200,
+    "register_per_second": 18.0,
+    "register_p50_ms": 140,
+    "register_p95_ms": 430,
+    "register_p99_ms": 440
+  }
+]
