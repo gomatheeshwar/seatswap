@@ -2,55 +2,55 @@
   {
     "traders": 1,
     "pending": 0,
-    "trade_count": 934,
-    "trade_per_second": 99.2,
-    "trade_p50_ms": 9,
-    "trade_p95_ms": 17,
+    "trade_count": 1172,
+    "trade_per_second": 122.9,
+    "trade_p50_ms": 5,
+    "trade_p95_ms": 19,
     "trade_p99_ms": 34
   },
   {
     "traders": 20,
     "pending": 0,
-    "trade_count": 1000,
-    "trade_per_second": 105.0,
+    "trade_count": 1330,
+    "trade_per_second": 125.8,
+    "trade_p50_ms": 90,
+    "trade_p95_ms": 390,
+    "trade_p99_ms": 1200
+  },
+  {
+    "traders": 1,
+    "pending": 500,
+    "trade_count": 754,
+    "trade_per_second": 79.2,
+    "trade_p50_ms": 8,
+    "trade_p95_ms": 32,
+    "trade_p99_ms": 110
+  },
+  {
+    "traders": 20,
+    "pending": 500,
+    "trade_count": 666,
+    "trade_per_second": 70.6,
     "trade_p50_ms": 170,
-    "trade_p95_ms": 330,
-    "trade_p99_ms": 450
+    "trade_p95_ms": 890,
+    "trade_p99_ms": 1200
   },
   {
     "traders": 1,
-    "pending": 500,
-    "trade_count": 626,
-    "trade_per_second": 66.4,
-    "trade_p50_ms": 14,
-    "trade_p95_ms": 22,
-    "trade_p99_ms": 43
+    "pending": 2000,
+    "trade_count": 486,
+    "trade_per_second": 54.2,
+    "trade_p50_ms": 13,
+    "trade_p95_ms": 48,
+    "trade_p99_ms": 120
   },
   {
     "traders": 20,
-    "pending": 500,
-    "trade_count": 580,
-    "trade_per_second": 55.0,
-    "trade_p50_ms": 280,
-    "trade_p95_ms": 1100,
+    "pending": 2000,
+    "trade_count": 480,
+    "trade_per_second": 51.7,
+    "trade_p50_ms": 270,
+    "trade_p95_ms": 1000,
     "trade_p99_ms": 1300
-  },
-  {
-    "traders": 1,
-    "pending": 2000,
-    "trade_count": 274,
-    "trade_per_second": 27.9,
-    "trade_p50_ms": 22,
-    "trade_p95_ms": 100,
-    "trade_p99_ms": 250
-  },
-  {
-    "traders": 20,
-    "pending": 2000,
-    "trade_count": 282,
-    "trade_per_second": 29.9,
-    "trade_p50_ms": 430,
-    "trade_p95_ms": 2900,
-    "trade_p99_ms": 3200
   }
 ]

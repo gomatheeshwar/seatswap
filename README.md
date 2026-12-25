@@ -23,21 +23,25 @@ register for each other's class) and with SeatSwap:
 | How they trade | Trades completed | Traders left with neither seat | Seats sniped |
 |---|---|---|---|
 | **SeatSwap** | **40 of 40** | **0** | **0** |
-| WhatsApp way, no wait at all | 37 of 40 | 3 | 3 |
+| WhatsApp way, no wait at all | 14 of 40 | 40 | 40 |
 | WhatsApp way, 1 second wait | 0 of 40 | 80 | 80 |
 | WhatsApp way, 5 second wait | 0 of 40 | 80 | 80 |
+
+With no wait, the result is down to luck: over five runs, some while the laptop was busy with other work, between 14 and
+37 of the 40 trades worked. The table shows the latest run. The other rows came out the same in all five.
 
 **How fast is it?** Trade requests run one at a time, and each new one searches all the pending ones. A finished two-way
 trade takes two requests.
 
 | Requests already pending | Trade requests per second | Typical wait, 20 pairs at once |
 |---|---|---|
-| 0 | 105 | 170 ms |
-| 500 | 55 | 280 ms |
-| 2,000 | 30 | 430 ms |
+| 0 | 126 | 90 ms |
+| 500 | 71 | 170 ms |
+| 2,000 | 52 | 270 ms |
 
-Ordinary registrations keep working meanwhile. With 60 pairs trading non-stop, a registration typically took 140 ms,
-against 110 ms with no trades.
+Ordinary registrations keep working meanwhile. A registration typically took 100 ms with no trades, 150 ms with 20 pairs
+trading non-stop and 67 ms with 60, so the typical wait shows no clear slowdown. The slowest ones do suffer: with 60 pairs,
+1 in 20 took 1.1 seconds or more, against 0.5 seconds with no trades.
 
 **What the numbers don't say.** The server, the database and the simulated students shared one Windows laptop, and each
 row is one short run, so treat the speeds as rough. The waits of 0, 1 and 5 seconds and two eager snipers per class are

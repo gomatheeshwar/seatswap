@@ -807,8 +807,8 @@ sequenceDiagram
 swap stayed inside a course. Now a circle can pass through any course, and we only know which ones after searching. If we
 locked just the courses of the two units, two halves of one circle could search at the same time and miss each other.
 
-**The cost** is that trade requests run one at a time, so there is a limit on how many fit in a second: about 105 with
-nothing pending, 55 with 500 pending and 30 with 2,000, on the author's laptop (section 8.5).
+**The cost** is that trade requests run one at a time, so there is a limit on how many fit in a second: about 125 with
+nothing pending, 70 with 500 pending and 50 with 2,000, on the author's laptop (section 8.5).
 
 **Registering doesn't take the lock, but it used to wait anyway.** Registers and trades share the server's threads and
 connections, and trades waiting for the lock used them all up. With 60 pairs trading, only 9 registrations got through in
@@ -1012,8 +1012,14 @@ the lock (one short run each, same laptop):
 | Registrations finished in 10 s, no trades (about 200 sent) | 82 | 180 |
 | Registrations finished in 10 s, 60 pairs trading | 9 | 200 |
 
+These are the numbers from the day of the fix, so that both columns were measured the same way. A later rerun, after the
+review fixes, gave about 125 trade requests per second with none pending and about 50 with 2,000. That is the run in
+`results/` and the README. Speeds vary this much between runs on a laptop, so the rerun doesn't show the code got faster.
+
 **A measuring mistake worth knowing.** The first numbers were wrong because the laptop kept going to sleep during the runs.
-`run.py` now keeps it awake, and everything was measured again, the old version included.
+`run.py` now keeps it awake, and everything was measured again, the old version included. The rerun hit a similar problem:
+another project's browser tests on the same laptop once cut the speed to 4 requests per second. Those speeds were
+thrown away. Close other heavy programs before measuring.
 
 ---
 
@@ -1157,7 +1163,7 @@ Know these. An interviewer will respect you for naming them yourself.
    time are now refused (section 6.5).
 
 7. **Trades run one at a time.** One lock for the whole system is simple to prove correct, but it limits trade requests to
-   about 105 per second, and to about 30 with 2,000 pending, because each search still loads every pending request
+   about 125 per second, and to about 50 with 2,000 pending, because each search still loads every pending request
    (section 8.5). The limits also assume one server process: several would share PostgreSQL's 100 connections.
 
 8. **A lab course must be created before anyone registers for its theory.** Otherwise those students would hold half a course
@@ -1272,7 +1278,7 @@ Try answering out loud before reading the model answer.
 16. **Why one lock for all trades instead of locking only the courses involved?**
     A circle can pass through any course, and which ones is known only after the search. With narrower locks, two halves of
     one circle could search at the same time and both find nothing. One lock is easy to prove correct. The price is that
-    trades run one at a time: about 105 requests a second, or 30 with 2,000 pending. Registering doesn't take the lock.
+    trades run one at a time: about 125 requests a second, or 50 with 2,000 pending. Registering doesn't take the lock.
 
 17. **Why isn't a plain breadth-first search enough to find a circle?**
     It remembers one way to reach each unit. If that way uses a student who is needed again later, it misses a circle that
