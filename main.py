@@ -33,7 +33,6 @@ LEDGER_ERROR_STATUS = {
     ledger.RegistrationNotFound: status.HTTP_404_NOT_FOUND,
 }
 
-# The same for the refusals of trading.
 TRADE_ERROR_STATUS = {
     trading.UnknownWantedOffering: status.HTTP_400_BAD_REQUEST,
     trading.RequestNotFound: status.HTTP_404_NOT_FOUND,

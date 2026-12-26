@@ -38,7 +38,6 @@ CREATE TABLE offerings (
     FOREIGN KEY (theory_offering_id, theory_course_id) REFERENCES offerings (id, course_id)
 );
 
--- A student holds at most one offering per course.
 CREATE TABLE registrations (
     id           BIGSERIAL PRIMARY KEY,
     student_id   BIGINT NOT NULL REFERENCES students(id),

@@ -97,7 +97,6 @@ def place(conn: psycopg.Connection, student_id: int, unit: Unit) -> list[Placeme
     The placements come back in the order of the unit.
     """
     try:
-        # Taking the seats and inserting the registrations succeed or fail together.
         with conn.transaction():
             # Lowest id first, so two students taking the same offerings can't deadlock.
             course_of = {
@@ -184,7 +183,7 @@ def remove(conn: psycopg.Connection, registration_ids: list[int]) -> list[Remova
     registrations meanwhile, nor use the student's swap requests while the caller cancels them.
     """
     lock_trades(conn, shared=True)
-    with conn.transaction():  # the deletes and the seat counts change together
+    with conn.transaction():
         # Lock the offerings before deleting, in the order everyone locks them.
         conn.execute(
             """
@@ -236,7 +235,7 @@ def rotate(conn: psycopg.Connection, moves: list[tuple[int, Unit, Unit]]) -> Non
 
     lock_trades(conn)
     try:
-        with conn.transaction():  # all the moves, or none of them
+        with conn.transaction():
             _lock_students(conn, students)
             for student_id, from_unit, to_unit in moves:
                 _move(conn, student_id, from_unit, to_unit)

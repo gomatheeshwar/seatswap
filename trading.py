@@ -205,7 +205,7 @@ def cancel(conn: psycopg.Connection, request_id: int) -> SwapRequest:
     ledger.lock_trades(conn)
     found = read(conn, request_id)
     if found.status == "cancelled":
-        return found  # a retried cancel gets the same answer
+        return found
     if found.status != "pending":
         raise TradeConflict(f"Swap request was already {found.status}")
 
@@ -291,8 +291,6 @@ def execute_cycle(conn: psycopg.Connection, new: SwapEdge) -> None:
         in_cycle = [edge.request_id for edge in cycle]
         expired = expire_unusable(conn, in_cycle)
         if not expired:
-            # The swap itself. A cycle is balanced (every offering in it loses one student and gains
-            # one), so the ledger accepts it and no seat is ever free for an outsider to take.
             try:
                 ledger.rotate(conn, [(edge.student_id, edge.from_unit, edge.to_unit) for edge in cycle])
                 break
